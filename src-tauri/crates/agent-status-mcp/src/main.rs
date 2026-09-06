@@ -253,18 +253,31 @@ fn parse_args() -> Option<PathBuf> {
     path
 }
 
+// Never return Err from main: on Windows an error propagated out of an async
+// main ends in a fastfail/abort (0xc0000409) instead of a clean exit, which
+// MCP hosts read as a crash during respawn/teardown races. Exit explicitly.
 #[tokio::main]
-async fn main() -> Result<()> {
-    let snapshot_path = parse_args()
-        .or_else(default_snapshot_path)
-        .ok_or_else(|| anyhow::anyhow!("could not resolve the app data directory"))?;
+async fn main() {
+    let snapshot_path = match parse_args().or_else(default_snapshot_path) {
+        Some(path) => path,
+        None => {
+            eprintln!("agent-status-mcp: could not resolve the app data directory — exiting");
+            std::process::exit(1);
+        }
+    };
     eprintln!("agent-status-mcp: serving snapshot {}", snapshot_path.display());
 
-    let service = AgentStatus::new(snapshot_path).serve(stdio()).await.inspect_err(|e| {
+    let service = match AgentStatus::new(snapshot_path).serve(stdio()).await {
+        Ok(service) => service,
+        Err(e) => {
+            eprintln!("agent-status-mcp: protocol error before handshake — exiting: {e:?}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = service.waiting().await {
         eprintln!("agent-status-mcp: serving error: {e:?}");
-    })?;
-    service.waiting().await?;
-    Ok(())
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]
