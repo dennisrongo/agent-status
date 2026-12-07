@@ -1,7 +1,7 @@
 {
   "version": "0.11.0",
   "notes": "Agent Usage Monitor 0.11.0",
-  "pub_date": "2026-12-07T18:20:10Z",
+  "pub_date": "2026-12-07T18:36:03Z",
   "platforms": {
     "darwin-aarch64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZDNiaEZoV2F0bDllbFl6WjFVbE5JbHB5aVQ4Mm1EUmJCTlNZTzduaGMybXpBQUNGVTQvUEZEUG1mT0FxNytzc3QwSEsydWZYMS9yQ0NUUm03dDM1SkgzTitMMXFzbmc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjY3NjA5CWZpbGU6QWdlbnQgVXNhZ2UgTW9uaXRvci5hcHAudGFyLmd6CnY1OGVNaG9Hd214RjZuUkt4am01NzlIcUMwVm52UW0ydVYvL1lwQlo4RFE3WHlWRHp4cW92elc2a2FydEhYcGNDQUM1VHFUTjNZbElmQjRPb2JLTEJBPT0K",
@@ -10,6 +10,10 @@
     "darwin-x86_64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZDNiaEZoV2F0bDllbFl6WjFVbE5JbHB5aVQ4Mm1EUmJCTlNZTzduaGMybXpBQUNGVTQvUEZEUG1mT0FxNytzc3QwSEsydWZYMS9yQ0NUUm03dDM1SkgzTitMMXFzbmc4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjY3NjA5CWZpbGU6QWdlbnQgVXNhZ2UgTW9uaXRvci5hcHAudGFyLmd6CnY1OGVNaG9Hd214RjZuUkt4am01NzlIcUMwVm52UW0ydVYvL1lwQlo4RFE3WHlWRHp4cW92elc2a2FydEhYcGNDQUM1VHFUTjNZbElmQjRPb2JLTEJBPT0K",
       "url": "https://github.com/dennisrongo/agent-status/releases/download/v0.11.0/Agent.Usage.Monitor.app.tar.gz"
+    },
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRZDNiaEZoV2F0bDJIY1JBWkVjUStxUEFXZW5qcTVrSlg1K2lsMGNzMCtvWkxFUWJuSDZNeTNkMzFaUVltQ04rQUE0NUFJMFZLL09hSjlQWWFKeWhwcHo4ajlJWjNncHdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NjY4NTYzCWZpbGU6QWdlbnQgVXNhZ2UgTW9uaXRvcl8wLjExLjBfeDY0LXNldHVwLm5zaXMuemlwCklEZ0R1djhHZmt0dWdxVmh2aEJIZGZjbDI2Y2EvZmZXWE5yWG0xMmhXaXBycnNORHhzUUNHVHBpVzdpQjJ2OGdlVWN2Ykl0V1dJSjZ1VERUOTFESUNRPT0K",
+      "url": "https://github.com/dennisrongo/agent-status/releases/download/v0.11.0/Agent.Usage.Monitor_0.11.0_x64-setup.nsis.zip"
     }
   }
 }
