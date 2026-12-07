@@ -67,8 +67,13 @@ Write-Host "tauri-doctor: repo = $repoRoot" -ForegroundColor Cyan
 # process whose image is one of our exe names (wherever it was launched from),
 # holds a Windows file lock the build script trips over.
 Write-Host "`n[1] App/sidecar processes locking build outputs" -ForegroundColor Cyan
+# The installed app has the same exe name (agent-status.exe) but runs from
+# %LOCALAPPDATA%\Agent Usage Monitor, not from the build tree, so it locks no
+# build output. Skip it: stopping it only closes the user's menubar widget.
+$installDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Agent Usage Monitor' } else { '' }
 $lockers = Stop-RepoProcesses -Reason 'locks target/binaries' -Filter {
     param($proc, $path)
+    if ($installDir -and $path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase)) { return $false }
     ($path.StartsWith($targetDir, [StringComparison]::OrdinalIgnoreCase)) -or
     ($path.StartsWith((Join-Path $srcTauri 'binaries'), [StringComparison]::OrdinalIgnoreCase)) -or
     ($exeNames -contains (Split-Path $path -Leaf))

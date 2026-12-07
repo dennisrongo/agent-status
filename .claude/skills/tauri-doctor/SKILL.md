@@ -9,8 +9,8 @@ Fixes the recurring local-dev build failures in this repo, via `scripts/tauri-do
 
 ## Mental model — why the build locks up
 
-- **Windows locks running exes.** The Tauri build script copies/links `agent-status.exe` and the MCP sidecar (`agent-status-mcp.exe`, also staged as `binaries/agent-status-mcp-x86_64-pc-windows-msvc.exe`). If any copy of those is running, the copy fails with `Os { code: 5, kind: PermissionDenied }` and the build panics in `tauri-build`. **macOS never gets this class of error** — Unix lets you replace a running binary's file.
-- **The sidecar respawns.** `agent-status-mcp` processes are spawned by MCP clients (python/node MCP servers configured to use this repo's debug build), not just by the app. Killing them is safe but they come back while the client lives — expect to re-run the doctor, or stop the MCP client / disable the MCP export in app settings during heavy dev.
+- **Windows locks running exes.** `tauri-build`'s `copy_binaries()` strips the target triple off the staged sidecar and calls `fs::remove_file(dest).unwrap()` before copying it to `target\<profile>\agent-status-mcp.exe` (`tauri-build 2.6.3`, `lib.rs:80`). If a process is running that file, the removal fails with `Os { code: 5, kind: PermissionDenied }` and the build script panics; relinking a running `target\debug\agent-status.exe` fails the same way. It hits **both profiles**: `target\debug` (dev builds, `cargo test`) and `target\release` (`release-win.ps1`, whose preflight names the lockers). Only a process running *out of the build tree* locks anything — a copy running from elsewhere, including the installed app, does not. **macOS never gets this class of error** — Unix lets you replace a running binary's file.
+- **The sidecar respawns.** `agent-status-mcp` processes are spawned by MCP clients, not just by the app — OpenCode/T3 sessions have been seen running `target\debug\agent-status-mcp.exe`, Python clients `target\release\agent-status-mcp.exe`. Killing them is safe but they come back while the client lives — expect to re-run the doctor, or stop the MCP client / disable the MCP export in app settings during heavy dev. `npm run install:mcp` points clients at a stable path so they stop locking `target`.
 - **Orphaned WebViews break the next launch (Windows).** When the app is force-killed, its `msedgewebview2.exe` children can survive and hold the app's EBWebView user-data lock; the next run then compiles fine but dies instantly with `exit code: 0xffffffff`. The `-WebView` flag matches WebView processes by command line containing the app identifier (`com.dennisrongo.agentstatus`) so Edge/Teams/VS Code WebViews are never touched.
 - **Cargo locks are advisory and stale-able.** A killed cargo/rustc can leave the target-dir file lock "held" by a dead process, and an interrupted build can leave half-written artifacts that fail the next link opaquely.
 
@@ -23,6 +23,8 @@ Fixes the recurring local-dev build failures in this repo, via `scripts/tauri-do
 - User: "the build is locked again", "fix the tauri errors", "cargo errors when running the app"
 
 Do **not** use it for Rust compile errors, type errors, or test failures — those are code problems; read the error and fix the code.
+
+Do **not** use it for `Is a directory` (os error 21) at the same `tauri-build` panic site either — that is not a lock. Cargo 1.100 (Nov 2026) moved build output to `target/<profile>/build/<pkg>/<hash>/out`, and `tauri-build 2.6.3` finds the target dir three levels above `OUT_DIR`, so it lands in `build/`, where the sidecar's copy target is the `agent-status-mcp` package's own directory. There is no process to kill. Pin the toolchain (`rust-toolchain.toml`, 1.99 or older) or upgrade `tauri-build` once a release handles the new layout. On Windows the same bug does not panic — it just copies the sidecar to the wrong folder, so `cargo run` / `tauri dev` cannot find it.
 
 ## Workflow (Windows)
 
@@ -75,5 +77,5 @@ Use it when a previous dev run is still alive (single-instance conflict / tray a
 - **Don't `rm -rf target` as a first response.** It's a 10+ minute rebuild for what is usually a 5-second process kill.
 - **Don't kill processes by PID guesswork.** The script filters by image path/name; hand-rolled `taskkill` on a PID from an old log can hit the wrong process.
 - **Don't edit the script to auto-kill MCP clients** (the python/node parents). They're the user's agent sessions — killing them kills real work. Report them instead.
-- **Don't use this for release builds** — `release-windows` owns that path.
+- **Don't use the blanket kill for release builds.** For a `release-win.ps1` build, stop only processes running from `src-tauri\target\release` or `src-tauri\binaries` — its preflight lists them — and leave everything else alone.
 - **PowerShell 5.1 reads .ps1 as ANSI without a BOM.** Keep the script pure ASCII (no em dashes / box-drawing chars) or it mis-parses — that bug has bitten once already.
