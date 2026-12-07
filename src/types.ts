@@ -167,6 +167,10 @@ export interface CodexWeek {
 export interface CursorWeek {
   days: WeekDay[];
   models: VendorKeyVal[];
+  /** Today's spend, pre-rendered ("$4.20") — the Daily KPI. */
+  todaySpend: string;
+  /** Usage events seen today. */
+  todayEvents: number;
   weekSpend: string;
   events: number;
   last: string;

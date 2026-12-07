@@ -1518,6 +1518,24 @@ function CursorOverview({
               </div>
             </div>
           )}
+          {!minimal && cursorWeek && (
+            <div className="kpis" style={{ gridTemplateColumns: "repeat(2, 1fr)" }}>
+              <div className="kpi">
+                <div className="k-label">Today</div>
+                <div className="k-num">{cursorWeek.todaySpend}</div>
+                <div className="k-sub">
+                  {cursorWeek.todayEvents} {cursorWeek.todayEvents === 1 ? "event" : "events"}
+                </div>
+              </div>
+              <div className="kpi">
+                <div className="k-label">Last 7 days</div>
+                <div className="k-num">{cursorWeek.weekSpend}</div>
+                <div className="k-sub">
+                  {cursorWeek.events} {cursorWeek.events === 1 ? "event" : "events"}
+                </div>
+              </div>
+            </div>
+          )}
           {!minimal && cursorWeek && cursorWeek.days.length > 0 && (
             <>
               <div className="sec-head">

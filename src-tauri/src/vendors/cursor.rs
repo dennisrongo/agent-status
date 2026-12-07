@@ -13,8 +13,9 @@
 //! `/aiserver.v1.DashboardService/<Method>`: `GetCurrentPeriodUsage` (plan
 //! spend vs. limit, USD cents), `GetPlanInfo` (plan name/price/cycle), and
 //! `GetHardLimit` (on-demand spend cap). A paged `GetFilteredUsageEvents`
-//! call feeds the tab's "Last 7 days" chart (Cursor writes no clean local
-//! session log, so the chart is API-sourced).
+//! call feeds the tab's "Last 7 days" chart plus the Daily (today) and Weekly
+//! (7-day) spend KPIs (Cursor writes no clean local session log, so the chart
+//! is API-sourced).
 //!
 //! The API is unofficial — every failure degrades to `VendorStatus::failed`,
 //! never a panic.
@@ -397,7 +398,11 @@ pub struct CursorWeek {
     pub days: Vec<WeekDay>,
     /// Per-model spend over the window ("claude-sonnet-4" -> "$12.40 · 63%").
     pub models: Vec<KeyVal>,
-    /// Window spend, pre-rendered ("$19.65").
+    /// Today's spend, pre-rendered ("$4.20") — the Daily KPI.
+    pub today_spend: String,
+    /// Usage events seen today.
+    pub today_events: usize,
+    /// Window spend, pre-rendered ("$19.65") — the Weekly KPI.
     pub week_spend: String,
     /// Usage events seen in the window.
     pub events: usize,
@@ -468,6 +473,9 @@ pub fn parse_week(v: &Value, now: DateTime<Utc>) -> CursorWeek {
     let mut by_day: HashMap<String, (f64, f64)> = HashMap::new(); // date -> (cents, tokens)
     let mut by_model: HashMap<String, f64> = HashMap::new(); // model -> cents
     let mut newest_ms: Option<i64> = None;
+    let mut today_events = 0usize;
+    let today = now.with_timezone(&Local).date_naive();
+    let today_key = today.format("%Y-%m-%d").to_string();
 
     for ev in events {
         let cents = ev
@@ -494,9 +502,12 @@ pub fn parse_week(v: &Value, now: DateTime<Utc>) -> CursorWeek {
             if let Some(day) = DateTime::from_timestamp_millis(ms)
                 .map(|t| t.with_timezone(&Local).format("%Y-%m-%d").to_string())
             {
-                let entry = by_day.entry(day).or_insert((0.0, 0.0));
+                let entry = by_day.entry(day.clone()).or_insert((0.0, 0.0));
                 entry.0 += cents;
                 entry.1 += toks;
+                if day == today_key {
+                    today_events += 1;
+                }
             }
         }
         let model = ev.get("model").and_then(|m| m.as_str()).unwrap_or("");
@@ -507,7 +518,6 @@ pub fn parse_week(v: &Value, now: DateTime<Utc>) -> CursorWeek {
 
     // Seven calendar days ending today, mirroring the GLM week chart; the bar
     // normalizes to the highest-spend day (Cursor is dollar-metered).
-    let today = now.with_timezone(&Local).date_naive();
     let mut max_cents = 0.0f64;
     let mut rows: Vec<(String, String, f64, f64)> = Vec::with_capacity(7);
     for i in (0..7).rev() {
@@ -538,6 +548,7 @@ pub fn parse_week(v: &Value, now: DateTime<Utc>) -> CursorWeek {
         .collect();
 
     let week_cents: f64 = rows.iter().map(|r| r.2).sum();
+    let today_spend = usd_cents(by_day.get(&today_key).map(|(c, _)| *c).unwrap_or(0.0));
     let models_sum: f64 = by_model.values().sum();
     let mut models: Vec<(String, f64)> = by_model.into_iter().collect();
     models.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -561,6 +572,8 @@ pub fn parse_week(v: &Value, now: DateTime<Utc>) -> CursorWeek {
     CursorWeek {
         days,
         models,
+        today_spend,
+        today_events,
         week_spend: usd_cents(week_cents),
         events: events.len(),
         last,
@@ -768,6 +781,8 @@ mod tests {
         assert_eq!(w.days[w.days.len() - 2].bar_pct, 100); // busiest day
         assert_eq!(w.week_spend, "$5.00");
         assert_eq!(w.events, 3);
+        assert_eq!(w.today_spend, "$2.00");
+        assert_eq!(w.today_events, 2);
         assert_ne!(w.last, "—");
         // Per-model: sonnet $2.00 (40%), gpt-5 $3.00 (60%) — sorted desc.
         assert_eq!(w.models.len(), 2);
@@ -782,6 +797,8 @@ mod tests {
         assert_eq!(w.days.len(), 7);
         assert!(w.days.iter().all(|d| d.cost_fmt == "$0.00" && d.bar_pct == 0));
         assert_eq!(w.week_spend, "$0.00");
+        assert_eq!(w.today_spend, "$0.00");
+        assert_eq!(w.today_events, 0);
         assert_eq!(w.events, 0);
         assert_eq!(w.last, "—");
         assert!(w.models.is_empty());
@@ -799,6 +816,8 @@ mod tests {
         assert_eq!(row.cost_fmt, "$0.05");
         assert_eq!(row.tok_fmt, "0");
         assert_eq!(w.events, 1);
+        assert_eq!(w.today_spend, "$0.05");
+        assert_eq!(w.today_events, 1);
     }
 
     #[test]
