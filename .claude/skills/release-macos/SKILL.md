@@ -39,13 +39,19 @@ Do **not** trigger for a local dev build (`npm run tauri dev`, `cargo build`) �
    git log $RANGE --no-merges --pretty=format:'  %s'
    ```
    State the resulting version and the `feat:`/breaking commit(s) behind a minor (or major), then proceed. The new version MUST be strictly greater than the current `tauri.conf.json` version — the auto-updater only fires on a newer one, so never re-publish an existing version. If there are no commits since the last tag, there is nothing to release — stop and say so.
-2. **Bump the version in all five files, kept identical:**
+2. **Bump the version in all six files, kept identical** (the same set as the previous bump commit — check with `git show --stat` on the last `bump version` commit):
    - `package.json` (`"version"`)
    - `package-lock.json` (both the top-level `"version"` and `packages.""` `"version"`)
    - `src-tauri/Cargo.toml` (`[package] version`)
-   - `src-tauri/Cargo.lock` (the `name = "agent-status"` package entry)
+   - `src-tauri/crates/agent-status-mcp/Cargo.toml` (`[package] version` — the sidecar crate is versioned in lockstep)
+   - `src-tauri/Cargo.lock` (both package entries: `name = "agent-status"` and `name = "agent-status-mcp"`)
    - `src-tauri/tauri.conf.json` (`"version"` — this is the value shown in-app and written into `latest.json`)
-   Then confirm all five match (`grep`).
+   Then confirm all six match:
+   ```bash
+   grep -H '"version"' package.json src-tauri/tauri.conf.json
+   grep -n '^version' src-tauri/Cargo.toml src-tauri/crates/agent-status-mcp/Cargo.toml
+   grep -A1 -E '^name = "agent-status(-mcp)?"$' src-tauri/Cargo.lock
+   ```
 3. **Typecheck:** `npm run build`. Fix any error before continuing.
 4. **Commit + push (signed):** stage, verify no secret is staged (`git diff --cached --name-only | grep -iE '\.env$|\.key$|\.p8$'` must be empty), commit the bump with a **signed** commit (`git commit -S`) so it shows the "Verified" badge on GitHub, then `git push origin main`. (One-time SSH-signing setup: see `docs/RELEASE.md` → *Verified commits*.)
 5. **Build + publish:** `./scripts/release-mac.sh --publish`. This builds universal (Intel + ARM), signs with Developer ID, notarizes + staples, **merges** the `darwin-aarch64` + `darwin-x86_64` entries into the tracked `updater/latest.json` (via `scripts/merge-manifest.mjs`, so a later Windows build can add `windows-x86_64` without clobbering these), generates **release notes from the commit log** since the previous tag, and creates the GitHub release `vX.Y.Z` (or refreshes notes + re-uploads if it already exists). It also uploads a version-less copy of the DMG, `Agent-Usage-Monitor-macOS.dmg`, so the website can link to the stable `…/releases/latest/download/Agent-Usage-Monitor-macOS.dmg` (human download only — the updater uses the versioned `.app.tar.gz`). Requires `.env` (Apple creds + `TAURI_SIGNING_PRIVATE_KEY`); the first signing of a session may need keychain "Always Allow".
@@ -73,7 +79,7 @@ See `docs/RELEASE.md` for the full runbook and `scripts/release-mac.sh` for the 
 **User:** "ship a 0.1.2 release"
 
 **Claude:**
-- Bumps all five files to 0.1.2, `npm run build`, commit + push.
+- Bumps all six files to 0.1.2, `npm run build`, commit + push.
 - Runs `./scripts/release-mac.sh --publish`, then curls the endpoint and confirms `0.1.2` with both arch keys at HTTP 200.
 - Reports the release URL and that installed `0.1.x` will show the update banner on next launch.
 
@@ -90,7 +96,7 @@ See `docs/RELEASE.md` for the full runbook and `scripts/release-mac.sh` for the 
 - ❌ Using `TAURI_SIGNING_PRIVATE_KEY_PATH` — the build reads `TAURI_SIGNING_PRIVATE_KEY` (a path or the key contents). The `_PATH` name is silently ignored and no `.sig` is produced.
 - ❌ Committing `.env` or the updater private key, or echoing their contents.
 - ❌ Re-publishing the same version (or a lower one) — installed apps won't update. Always bump first.
-- ❌ Bumping only some of the five version files — a mismatch means a confusing in-app version, a manifest that doesn't match the binary, or a stale `package-lock.json`.
+- ❌ Bumping only some of the six version files — a mismatch means a confusing in-app version, a manifest that doesn't match the binary, or a stale `package-lock.json`.
 - ❌ Hand-writing `latest.json` from scratch — go through `scripts/merge-manifest.mjs` (the script does). A from-scratch darwin-only manifest would wipe a `windows-x86_64` entry a Windows build added for the same version.
 - ❌ Forgetting to commit `updater/latest.json` — the Windows build pulls it to learn the mac signatures; a stale committed manifest makes Windows merge against the wrong version.
 - ✅ Bump everywhere → typecheck → signed commit → `--publish` → signed commit of `updater/latest.json` → verify the live endpoint.
