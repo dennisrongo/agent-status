@@ -41,13 +41,14 @@ export function generatedLabel(generatedMs: number, fallback: string): string {
 export function splitReset(value: string): { label: string; time: string } {
   const v = value.trim();
   // The marker either leads the string or follows the " · " that joins it to
-  // counts; the optional "in" absorbs the bare "resets <date>" form.
-  const m = v.match(/^(.*?· )?resets (?:in )?(.+)$/);
+  // counts; preserve whether "in" was present so calendar dates render as
+  // "resets 2027-01-01" rather than "resets in 2027-01-01".
+  const m = v.match(/^(.*?· )?resets (in )?(.+)$/);
   // A bare duration (e.g. "2h 15m", "3d 0h", "45m") from the Claude path.
   if (!m) {
     return /^\d+[dhm]/.test(v)
       ? { label: "resets in", time: v }
       : { label: "", time: v };
   }
-  return { label: `${m[1] ?? ""}resets in`, time: m[2] };
+  return { label: `${m[1] ?? ""}resets${m[2] ? " in" : ""}`, time: m[3] };
 }

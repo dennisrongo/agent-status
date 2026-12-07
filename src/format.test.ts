@@ -86,8 +86,12 @@ describe("splitReset", () => {
 
   it("splits a composite with a calendar date after the marker", () => {
     expect(splitReset("1.1K of 5K left · resets 2026-07-01")).toEqual({
-      label: "1.1K of 5K left · resets in",
+      label: "1.1K of 5K left · resets",
       time: "2026-07-01",
+    });
+    expect(splitReset("77 / 1.9K · resets 2027-01-01")).toEqual({
+      label: "77 / 1.9K · resets",
+      time: "2027-01-01",
     });
   });
 

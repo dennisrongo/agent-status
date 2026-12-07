@@ -191,11 +191,11 @@ pub fn parse(v: &Value) -> VendorStatus {
             let (primary, secondary) = if let Some(allowance) = allowance {
                 let remaining = (allowance - used).max(0.0);
                 let used_pct = (used / allowance * 100.0).clamp(0.0, 100.0);
-                detail.push(KeyVal::meter(
-                    "AI credits",
-                    format!("{} / {}", fmt_count(used), fmt_count(allowance)),
-                    used_pct,
-                ));
+                let meter_val = match &reset {
+                    Some(d) => format!("{} / {} · resets {d}", fmt_count(used), fmt_count(allowance)),
+                    None => format!("{} / {}", fmt_count(used), fmt_count(allowance)),
+                };
+                detail.push(KeyVal::meter("AI credits", meter_val, used_pct));
                 let secondary = match &reset {
                     Some(d) => format!(
                         "{} of {} left · resets {d}",
@@ -315,12 +315,13 @@ pub fn parse(v: &Value) -> VendorStatus {
         // show a negative "used".
         let used = (e - r).max(0.0);
         // A quota meter (used %, status-colored bar) so the popover matches
-        // Claude's and GLM's rows; the count rides in the row's faint slot.
-        detail.push(KeyVal::meter(
-            "Premium requests",
-            format!("{} / {}", fmt_count(used), fmt_count(e)),
-            used_pct,
-        ));
+        // Claude's and GLM's rows; the count and reset date ride in the row's
+        // faint slot.
+        let meter_val = match &reset {
+            Some(d) => format!("{} / {} · resets {d}", fmt_count(used), fmt_count(e)),
+            None => format!("{} / {}", fmt_count(used), fmt_count(e)),
+        };
+        detail.push(KeyVal::meter("Premium requests", meter_val, used_pct));
     }
     if let Some(r) = &reset {
         detail.push(KeyVal::text("Resets", r.clone()));
@@ -961,10 +962,12 @@ mod tests {
         assert_eq!(s.secondary, "1.8K of 1.9K left · resets 2027-01-01");
         assert!(s.detail.iter().any(|d| d.label == "Plan" && d.value == "Business"));
         assert!(s.detail.iter().any(|d| d.label == "Organization" && d.value == "CodeStackSJ"));
-        assert!(s
-            .detail
-            .iter()
-            .any(|d| d.label == "AI credits" && d.value == "77 / 1.9K" && d.pct == Some(4.1) && d.status == Some("ok")));
+        assert!(s.detail.iter().any(|d| {
+            d.label == "AI credits"
+                && d.value == "77 / 1.9K · resets 2027-01-01"
+                && d.pct == Some(4.1)
+                && d.status == Some("ok")
+        }));
         assert!(s.detail.iter().any(|d| d.label == "Resets" && d.value == "2027-01-01"));
         assert!(s.detail.iter().any(|d| d.label == "Overage" && d.value == "0"));
         assert!(s
@@ -998,9 +1001,10 @@ mod tests {
             let s = parse(&v);
             assert!(s.ok, "plan {plan} should parse cleanly");
             assert!(
-                s.detail
-                    .iter()
-                    .any(|d| d.label == "AI credits" && d.value == format!("500 / {expected_limit}")),
+                s.detail.iter().any(|d| {
+                    d.label == "AI credits"
+                        && d.value == format!("500 / {expected_limit} · resets 2027-01-01")
+                }),
                 "plan {plan} expected limit {expected_limit}, got {:?}",
                 s.detail
             );
