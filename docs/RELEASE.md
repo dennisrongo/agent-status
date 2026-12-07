@@ -125,8 +125,8 @@ up** — losing it means existing installs can never auto-update again.
 To ship an update:
 
 1. Bump `version` in **`package.json`**, **`package-lock.json`** (top-level +
-   `packages.""`), **`src-tauri/Cargo.toml`**, **`src-tauri/Cargo.lock`**, and
-   **`src-tauri/tauri.conf.json`** (keep all five in sync — `tauri.conf.json` is the
+   `packages.""`), **`src-tauri/Cargo.toml`**, **`src-tauri/crates/agent-status-mcp/Cargo.toml`**, **`src-tauri/Cargo.lock`** (both entries), and
+   **`src-tauri/tauri.conf.json`** (keep all six in sync — `tauri.conf.json` is the
    value shown in the app and written into `latest.json`). Commit (signed — see
    [Verified commits](#verified-commits)).
 2. Run **`./scripts/release-mac.sh --publish`**. This signs + notarizes, produces
@@ -298,6 +298,9 @@ own web-flow key automatically.
 | Windows: updater prompts/fails on a password | **The updater key has no password.** Its base64 decodes to `rsign encrypted secret key`, but that "encrypted" header is just the minisign/`rsign` format label — the key was generated with an **empty** password. Sign with `TAURI_PRIVATE_KEY_PASSWORD=""` (or `tauri signer sign -p ""`). Never set a real password. |
 | Windows: `tauri build` produced only the `.exe`, no `.nsis.zip`/`.sig` (ends with *A public key has been found, but no private key*) | The bundled signing step silently skipped the updater artifacts. Either the env var isn't exported into the build, or the backgrounded build dropped it. Re-run in the foreground with `export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/agent-status-updater.key)"; export TAURI_PRIVATE_KEY_PASSWORD=""`. |
 | Windows: signing still won't produce `.nsis.zip` | Build the updater payload **manually** as a fallback (see [Manual `.nsis.zip` fallback](#manual-nsiszip-fallback) below) — it's a stored zip of the installer, signed separately. |
+| Build script panics with `Access is denied` (os error 5) | A process is running an exe from `src-tauri/target` — MCP clients spawn `agent-status-mcp.exe` straight from `target\debug` or `target\release`. Stop only processes running from `target` or `binaries`; the installed app under `%LOCALAPPDATA%\Agent Usage Monitor` has the same exe name but locks nothing. For dev builds `scripts/tauri-doctor.ps1` does this; `release-win.ps1 -Preflight` names release-tree lockers. |
+| Build script panics with `Is a directory` (os error 21), Linux/macOS | Not a lock. Cargo 1.100 changed the build-dir layout, so `tauri-build 2.6.3` copies the sidecar into `build/`. Pin the toolchain to 1.99 or older (`rust-toolchain.toml`) or upgrade `tauri-build` once a release handles the new layout. |
+| Windows app shows *Couldn't check — None of the fallback platforms …* | The live `latest.json` is darwin-only: the macOS half is published and the Windows half is not yet. It clears as soon as the Windows step uploads the merged manifest. |
 
 ### Manual `.nsis.zip` fallback
 

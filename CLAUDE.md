@@ -14,13 +14,14 @@ npm install                 # NOTE: if your shell has NODE_ENV=production, use
 npm run tauri dev           # run the app (Vite + Rust, hot reload)
 npm run tauri build         # bundle an UNSIGNED .app + .dmg (local testing only)
 npm run build               # frontend only: tsc typecheck + vite build → dist/
+npm test                    # JS unit tests (vitest: src/**/*.test.ts, *.test.tsx)
 
 cd src-tauri && cargo test --all          # full Rust suite (scanner, encryption, vendor parsers)
 cd src-tauri && cargo test scan_          # one module/group by name substring
 cd src-tauri && cargo test --lib status_for   # a single test fn
 ```
 
-There is no JS test runner and no separate lint step — `npm run build` runs `tsc` (strict) as the typecheck gate. Rust is the source of nearly all logic; prefer `cargo test` when changing backend behavior.
+There is no separate lint step — `npm run build` runs `tsc` (strict) as the typecheck gate, and `npm test` runs the vitest suite (`*.test.ts` / `*.test.tsx` under `src/`). Rust is the source of nearly all logic; run both `cargo test --all` and `npm test` before a release or when changing shared types.
 
 The Vite dev server is fixed to port **5173** (`strictPort`); `tauri dev` expects it there.
 
@@ -31,7 +32,7 @@ Releases are signed + notarized + auto-updating and are driven by skills, **not*
 - macOS: the `release-macos` skill → `scripts/release-mac.sh` (needs `.env`, see `.env.example` + `docs/RELEASE.md`).
 - Windows: the `release-windows` skill → `scripts/release-win.ps1`. Windows is always a **follower** that merges its `windows-x86_64` entry into the *same* GitHub release macOS already created (via `scripts/merge-manifest.mjs`) — never clobber the mac signatures or notes.
 
-A version bump must stay in sync across **`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json`** — the release skills handle this.
+A version bump must stay in sync across **`package.json`, `package-lock.json` (two places), `src-tauri/Cargo.toml`, `src-tauri/crates/agent-status-mcp/Cargo.toml`, `src-tauri/Cargo.lock` (both entries), and `src-tauri/tauri.conf.json`** — the release skills handle this.
 
 ### Signing key — there is NO password
 
