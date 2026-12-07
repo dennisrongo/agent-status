@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { ResetText } from "./ResetText";
 import { tileLabel } from "../format";
+import { useUpdateStatus } from "../hooks/useUpdater";
 import { fitWindowHeight } from "../platform";
 import { isTauriReady } from "../tauriReady";
 import type { TooltipProvider, UsageSnapshot, VendorStatus } from "../types";
@@ -22,6 +23,9 @@ const WIDTH = 300;
 export function HoverPopover() {
   const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null);
   const [provider, setProvider] = useState<TooltipProvider>("claude");
+  // Mirrors the Rust background update check so a pending release is visible
+  // on a mere hover, before the user ever opens the dropdown.
+  const update = useUpdateStatus();
   const lastGenMs = useRef(-1);
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -59,11 +63,20 @@ export function HoverPopover() {
     if (!isTauriReady() || !rootRef.current) return;
     const height = Math.max(60, Math.ceil(rootRef.current.offsetHeight));
     fitWindowHeight(getCurrentWindow(), WIDTH, height).catch(() => {});
-  }, [snapshot, provider]);
+  }, [snapshot, provider, update]);
 
   return (
     <div className="hover-pop" ref={rootRef}>
       <HoverContent snapshot={snapshot} provider={provider} />
+      {update?.available && (
+        <div className="update-pill hp-update" role="status">
+          <span className="hp-update-dot" />
+          <span>
+            Update available{update.version ? ` · v${update.version}` : ""}
+          </span>
+          <span className="hp-update-hint">click icon to install</span>
+        </div>
+      )}
     </div>
   );
 }

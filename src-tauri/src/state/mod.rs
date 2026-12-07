@@ -178,6 +178,10 @@ pub struct AppState {
     /// `CURSOR_WEEK_MIN_SECS`). Cleared when the key changes so a new key
     /// refetches immediately.
     pub cursor_week_attempted_at: Option<DateTime<Utc>>,
+    /// Result of the most recent *successful* update check (see `updater`).
+    /// Served to windows on mount so the banner / hover popover show a pending
+    /// update immediately, without re-hitting the endpoint.
+    pub update_status: Option<crate::updater::UpdateStatus>,
 }
 
 /// Serializes `collect()` so concurrent callers (refresh-on-open, the frontend
@@ -278,6 +282,7 @@ impl AppState {
             cursor_week_last_good: None,
             cursor_week_last_good_at: None,
             cursor_week_attempted_at: None,
+            update_status: None,
         }
     }
 }

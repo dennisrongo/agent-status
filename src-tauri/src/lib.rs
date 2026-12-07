@@ -9,6 +9,7 @@ pub mod settings;
 pub mod state;
 pub mod storage;
 pub mod tray;
+pub mod updater;
 pub mod vendors;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +79,16 @@ pub fn run() {
                 tracing::warn!("failed to sync launch-at-login: {e}");
             }
 
+            // Background update check: retries with backoff until it gets a
+            // definitive answer, then re-checks every few hours. Runs whether
+            // or not any window is visible so a new release badges the tray
+            // and pre-populates the banner without the user asking (see
+            // `updater`). Skipped in dev builds unless AGENT_STATUS_UPDATER is
+            // set, since there's no signed manifest to compare against.
+            if updater::background_enabled() {
+                updater::spawn_background(handle.clone());
+            }
+
             // Background refresh loop: re-scan the logs on an interval and push
             // the fresh snapshot to the frontend.
             let bg = handle.clone();
@@ -145,7 +156,8 @@ pub fn run() {
             commands::set_minimal_view,
             commands::fit_tray_window,
             commands::set_tooltip_provider,
-            commands::set_update_available,
+            commands::get_update_status,
+            commands::check_for_update,
             commands::set_window_mode,
             commands::set_hidden_providers,
             commands::set_refresh_secs,

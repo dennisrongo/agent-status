@@ -295,3 +295,15 @@ export interface McpAgent {
   configPath: string;
   commandPath: string | null;
 }
+
+/**
+ * Result of the most recent successful background update check. Mirrors
+ * `updater::UpdateStatus` in Rust; delivered via `get_update_status` and the
+ * `update-status` event.
+ */
+export interface UpdateStatus {
+  available: boolean;
+  version: string | null;
+  notes: string | null;
+  checkedMs: number;
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "hover",
+  "description": "Capabilities for the tray hover popover: read-only preview, fits its own height, never installs updates",
+  "windows": ["hover"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-set-size"
+  ]
+}

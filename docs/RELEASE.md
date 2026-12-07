@@ -110,7 +110,7 @@ warning.
 
 ## 5. Publishing an auto-update
 
-The app checks for updates on launch (`src/hooks/useUpdater.ts`) against:
+The app checks for updates in the background (`src-tauri/src/updater.rs`: 20s after launch, retrying with backoff, then every 4h; `src/hooks/useUpdater.ts` only mirrors the result and drives install) against:
 
 ```
 https://github.com/dennisrongo/agent-status/releases/latest/download/latest.json

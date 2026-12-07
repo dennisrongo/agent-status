@@ -45,7 +45,7 @@ A Rust timer re-scans and pushes fresh data to the UI — **auto-refresh interva
 Menubar-only (`LSUIElement`), click-to-toggle dropdown, single-instance, optional **launch-at-login**, and a **dock/float window mode** (float makes the header a drag handle). A compact **minimal view** trims the Overview to headline stats, and a **tray hover popover** previews the top meters — pick which provider it shows in Settings.
 
 ### Self-updating
-Signed auto-updates via the Tauri updater — an in-app "Update & restart" banner appears when a newer build ships, and the **tray icon badges** a dot when an update is available.
+Signed auto-updates via the Tauri updater — the app checks for new builds in the background (retrying with backoff when offline, re-checking every 4 hours, whether or not the window is open). When one ships, the **tray icon badges** a dot, the tray hover popover says so, and an in-app "Update & restart" banner appears at the top of the dropdown.
 
 ---
 

@@ -90,10 +90,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 
 /// Swap the tray icon + tooltip to reflect whether a signed update is
 /// available. The icon is looked up by its fixed id (`TRAY_ID`), so this works
-/// on the already-built tray without rebuilding it. Called from the frontend's
-/// updater hook whenever it (re)checks the endpoint — including on startup and
-/// on a 4-hour interval, so a long-running app surfaces the indicator without
-/// the dropdown needing to be open.
+/// on the already-built tray without rebuilding it. Called from
+/// `updater::apply` after every definitive background or manual check, so a
+/// long-running app surfaces the indicator without the dropdown needing to be
+/// open.
 ///
 /// No-op if the tray can't be found (e.g. during very early startup); the next
 /// check will retry.

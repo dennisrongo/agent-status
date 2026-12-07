@@ -65,7 +65,9 @@ src/ (React)                         src-tauri/src/ (Rust)
   renders snapshot  ◀── event ────── encryption/ settings/ state/ storage/
                   "usage-updated"    mcp/       snapshot export + agent registration
                                      tray.rs    menubar icon + dropdown
+                                     updater.rs background update check
                                        ▲ lib.rs: background timer loop
+                  "update-status" ◀── updater.rs → tray badge + banner + hover
 ```
 
 When `settings.mcp_enabled` is on, `collect()` also writes a compact
@@ -104,7 +106,7 @@ lipo both arches).
 - **`CollectLock`** (a `tokio::sync::Mutex` in [state/mod.rs](src-tauri/src/state/mod.rs), managed separately from `AppState` because it's held across `.await`) serializes all `collect()` calls. On window open, `refresh_on_open` and the frontend's `get_usage` fire near-simultaneously; without serialization they race the rate-limited live endpoint and emit conflicting estimate-vs-live snapshots.
 - **Live `/usage` throttle**: the live Claude endpoint rate-limits hard, so it's fetched at most once per `LIVE_CLAUDE_MIN_SECS` (120s) regardless of the faster log-scan refresh interval. Between fetches, `collect()` serves `live_claude_buckets` (the last *good* live reading). Never fall back to the local estimate mid-stream — the two are on different scales and the meters would visibly flip-flop. The live-data state machine has distinct UI states (`live` / `pending` / `needs_reauth` / `signed_out`) — read the big `if live_claude { … }` block before touching it.
 - **Out-of-order snapshots**: `Meta.generatedMs` stamps every snapshot; the frontend (`useUsage`'s `applySnapshot`) drops any snapshot older than what's displayed. Multiple emitters race, so this guard is load-bearing.
-- The background loop **only polls while the window is visible** — no network calls when the dropdown is hidden. The one exception: when the MCP export (`settings.mcp_enabled`) is on, it also collects every `MCP_HIDDEN_TICK_SECS` while hidden so the snapshot agents read stays fresh.
+- The background loop **only polls while the window is visible** — no vendor API calls when the dropdown is hidden. Two exceptions: when the MCP export (`settings.mcp_enabled`) is on, it also collects every `MCP_HIDDEN_TICK_SECS` while hidden so the snapshot agents read stays fresh; and the **update checker** ([updater.rs](src-tauri/src/updater.rs)) is a separate task that polls the release manifest regardless of visibility (20s after launch, backoff on failure, every 4h after a definitive answer). Do not gate it on the window — that reintroduces the missed-release bug it exists to fix. It caches `UpdateStatus` in `AppState`, badges the tray, and emits `update-status`; the frontend (`useUpdater`) only mirrors that state, and the About tab's manual button goes through the same `check_for_update` path. Results are ordered by issue time (`checkedMs`) so a slow older check can't overwrite a newer one. Skipped in dev builds unless `AGENT_STATUS_UPDATER` is set.
 
 ### Sessions come from several log formats, and they disagree
 
