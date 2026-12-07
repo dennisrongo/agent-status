@@ -1,0 +1,15 @@
+# Pinned on purpose -- do not bump casually.
+#
+# Cargo 1.100 changed the build-dir layout (build/<pkg>/<hash>/out), and
+# tauri-build 2.6.3 -- the newest stable 2.x -- finds the target dir a fixed
+# three levels above OUT_DIR. On 1.100+ it therefore copies the sidecar into
+# build/, where the copy target is the agent-status-mcp package's own
+# directory: the build script panics ("Is a directory" on macOS and Linux).
+# 1.99.1 is the last release before that change.
+#
+# Lift the pin only once a tauri-build release handles the new layout. CI
+# reads this file (.github/workflows/unit-tests.yml). A pinned toolchain has
+# its own targets: on macOS run `rustup target add x86_64-apple-darwin` from
+# the repo before a universal build.
+[toolchain]
+channel = "1.99.1"

@@ -25,6 +25,8 @@ There is no separate lint step — `npm run build` runs `tsc` (strict) as the ty
 
 The Vite dev server is fixed to port **5173** (`strictPort`); `tauri dev` expects it there.
 
+Rust is pinned to **1.99.1** by `rust-toolchain.toml` — Cargo 1.100's build-dir layout breaks `tauri-build 2.6.3`. Rustup installs it on first use; on macOS also run `rustup target add x86_64-apple-darwin` from the repo once, for the universal release build. Lift the pin only once a `tauri-build` release handles the new layout.
+
 ### Releases
 
 Releases are signed + notarized + auto-updating and are driven by skills, **not** raw build commands:

@@ -24,7 +24,7 @@ Fixes the recurring local-dev build failures in this repo, via `scripts/tauri-do
 
 Do **not** use it for Rust compile errors, type errors, or test failures — those are code problems; read the error and fix the code.
 
-Do **not** use it for `Is a directory` (os error 21) at the same `tauri-build` panic site either — that is not a lock. Cargo 1.100 (Nov 2026) moved build output to `target/<profile>/build/<pkg>/<hash>/out`, and `tauri-build 2.6.3` finds the target dir three levels above `OUT_DIR`, so it lands in `build/`, where the sidecar's copy target is the `agent-status-mcp` package's own directory. There is no process to kill. Pin the toolchain (`rust-toolchain.toml`, 1.99 or older) or upgrade `tauri-build` once a release handles the new layout. On Windows the same bug does not panic — it just copies the sidecar to the wrong folder, so `cargo run` / `tauri dev` cannot find it.
+Do **not** use it for `Is a directory` (os error 21) at the same `tauri-build` panic site either — that is not a lock. Cargo 1.100 (Nov 2026) moved build output to `target/<profile>/build/<pkg>/<hash>/out`, and `tauri-build 2.6.3` finds the target dir three levels above `OUT_DIR`, so it lands in `build/`, where the sidecar's copy target is the `agent-status-mcp` package's own directory. There is no process to kill. The repo pins Rust 1.99.1 (`rust-toolchain.toml`) for this reason, so seeing this means an override or `RUSTUP_TOOLCHAIN` is beating the file — check `rustup show active-toolchain`. Lift the pin only once a `tauri-build` release handles the new layout. On Windows the same bug does not panic — it just copies the sidecar to the wrong folder, so `cargo run` / `tauri dev` cannot find it.
 
 ## Workflow (Windows)
 
