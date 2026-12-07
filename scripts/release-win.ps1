@@ -187,6 +187,35 @@ function Invoke-Preflight {
     }
   }
 
+  # --- Release build outputs not locked by a running process ---------------
+  # tauri-build's copy_binaries() calls fs::remove_file(dest).unwrap() before
+  # copying the staged sidecar to target\<profile>\agent-status-mcp.exe, and
+  # cargo cannot relink a running target\release\agent-status.exe. A process
+  # running OUT OF this repo's build tree (MCP clients spawn agent-status-mcp
+  # straight from target\release or target\debug) therefore fails the build
+  # with "Access is denied" (os error 5), often minutes into a release build.
+  # Only the release tree matters here. The installed app lives elsewhere and
+  # never locks a build output.
+  $lockDirs = @(
+    (Join-Path $Root 'src-tauri\target\release'),
+    (Join-Path $Root 'src-tauri\binaries')
+  ) | ForEach-Object { $_.TrimEnd('\') + '\' }
+  $lockers = @(Get-Process | Where-Object {
+    $lockPath = $null
+    try { $lockPath = $_.Path } catch {}
+    if (-not $lockPath) { return $false }
+    foreach ($lockDir in $lockDirs) {
+      if ($lockPath.StartsWith($lockDir, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+  })
+  if ($lockers.Count -eq 0) {
+    Add-Check 'Release outputs unlocked' 'OK' 'nothing runs from target\release or binaries'
+  } else {
+    $lockerText = ($lockers | ForEach-Object { '{0}({1})' -f $_.ProcessName, $_.Id }) -join ', '
+    Add-Check 'Release outputs unlocked' 'FAIL' $lockerText 'These processes run from the build tree and will fail the build. Stop them (usually agent-status-mcp servers spawned by MCP clients), then re-run -Preflight.'
+  }
+
   # --- Git / branch / freshness ---
   if (-not (Has-Command 'git')) {
     Add-Check 'Git' 'FAIL' '' 'Install Git for Windows: https://git-scm.com.'
