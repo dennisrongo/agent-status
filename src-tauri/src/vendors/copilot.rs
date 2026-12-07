@@ -11,9 +11,12 @@
 //!
 //! Response carries `quota_snapshots.premium_interactions` with
 //! `entitlement` / `remaining` / `percent_remaining` / `unlimited`, plus
-//! top-level `copilot_plan` and `quota_reset_date[_utc]`. Org/enterprise Business
-//! and Enterprise seats are frequently `unlimited`, so the parser handles both a
-//! finite quota (draw a real % meter) and an unlimited plan (render "unlimited").
+//! top-level `copilot_plan` and `quota_reset_date[_utc]`. On token-based
+//! billing plans (`token_based_billing: true`), monthly AI Credits are tracked
+//! via `credits_used` (often alongside `entitlement: 0` / `unlimited: true`),
+//! so the parser computes the monthly meter against a positive `entitlement`
+//! or the published plan allowance. Legacy request-based plans still render a
+//! finite % meter or "unlimited".
 
 use serde_json::Value;
 use std::time::Duration;
@@ -137,11 +140,11 @@ pub async fn fetch(stored_token: Option<String>) -> FetchOutcome {
 }
 
 /// Pure parser for the `/copilot_internal/user` response. Maps the
-/// premium-interactions snapshot to the shared `VendorStatus`.
+/// premium-interactions snapshot (either token-based monthly AI Credits or
+/// legacy request-based quota) to the shared `VendorStatus`.
 pub fn parse(v: &Value) -> VendorStatus {
-    let plan = v
-        .get("copilot_plan")
-        .and_then(|p| p.as_str())
+    let raw_plan = v.get("copilot_plan").and_then(|p| p.as_str());
+    let plan = raw_plan
         .map(titleize_plan)
         .unwrap_or_else(|| "Copilot".to_string());
     let reset = v
@@ -158,8 +161,6 @@ pub fn parse(v: &Value) -> VendorStatus {
         return shape_error("no premium-request quota in response");
     };
 
-    let unlimited = snap.get("unlimited").and_then(|u| u.as_bool()).unwrap_or(false);
-
     let mut detail = vec![KeyVal::text("Plan", plan.clone())];
     if let Some(org) = seat_org(v) {
         detail.push(KeyVal::text("Organization", org));
@@ -167,6 +168,87 @@ pub fn parse(v: &Value) -> VendorStatus {
     if let Some(since) = member_since(v) {
         detail.push(KeyVal::text("Member since", since));
     }
+
+    let token_based = snap
+        .get("token_based_billing")
+        .and_then(|b| b.as_bool())
+        .or_else(|| v.get("token_based_billing").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let credits_used = snap
+        .get("credits_used")
+        .and_then(value_as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0);
+
+    if token_based {
+        if let Some(used) = credits_used {
+            let explicit_entitlement = snap
+                .get("entitlement")
+                .and_then(value_as_f64)
+                .filter(|e| e.is_finite() && *e > 0.0);
+            let allowance =
+                explicit_entitlement.or_else(|| monthly_ai_credits_allowance(raw_plan));
+
+            let (primary, secondary) = if let Some(allowance) = allowance {
+                let remaining = (allowance - used).max(0.0);
+                let used_pct = (used / allowance * 100.0).clamp(0.0, 100.0);
+                detail.push(KeyVal::meter(
+                    "AI credits",
+                    format!("{} / {}", fmt_count(used), fmt_count(allowance)),
+                    used_pct,
+                ));
+                let secondary = match &reset {
+                    Some(d) => format!(
+                        "{} of {} left · resets {d}",
+                        fmt_count(remaining),
+                        fmt_count(allowance)
+                    ),
+                    None => format!("{} of {} left", fmt_count(remaining), fmt_count(allowance)),
+                };
+                (format!("{:.0}% used", used_pct), secondary)
+            } else {
+                detail.push(KeyVal::text("AI credits", format!("{} used", fmt_count(used))));
+                let secondary = match (seat_org(v), &reset) {
+                    (Some(org), Some(d)) => format!("{plan} seat · {org} · resets {d}"),
+                    (Some(org), None) => format!("{plan} seat · {org}"),
+                    (None, Some(d)) => format!("{plan} · resets {d}"),
+                    (None, None) => format!("{plan} · AI credits"),
+                };
+                (format!("{} used", fmt_count(used)), secondary)
+            };
+
+            if let Some(r) = &reset {
+                detail.push(KeyVal::text("Resets", r.clone()));
+            }
+            if snap
+                .get("overage_permitted")
+                .and_then(|o| o.as_bool())
+                .unwrap_or(false)
+            {
+                if let Some(o) = snap
+                    .get("overage_count")
+                    .and_then(value_as_f64)
+                    .filter(|n| n.is_finite())
+                {
+                    detail.push(KeyVal::text("Overage", fmt_count(o)));
+                }
+            }
+            if let Some(caps) = capabilities(v) {
+                detail.push(KeyVal::text("Capabilities", caps));
+            }
+
+            return VendorStatus {
+                configured: true,
+                ok: true,
+                error: None,
+                primary,
+                secondary,
+                detail,
+                auth_expired: false,
+            };
+        }
+    }
+
+    let unlimited = snap.get("unlimited").and_then(|u| u.as_bool()).unwrap_or(false);
 
     if unlimited {
         // Business/Enterprise seats are typically unlimited across every quota
@@ -552,6 +634,24 @@ fn value_as_f64(v: &Value) -> Option<f64> {
     }
 }
 
+/// Published monthly AI Credit allowances for token-based billing plans
+/// (<https://docs.github.com/en/copilot/get-started/plans>). Used when the API
+/// returns `entitlement: 0` alongside `token_based_billing: true`.
+fn monthly_ai_credits_allowance(raw_plan: Option<&str>) -> Option<f64> {
+    match raw_plan?.trim().to_ascii_lowercase().as_str() {
+        "pro" | "individual_pro" | "individual" | "copilot_pro" => Some(1_000.0),
+        "business" | "copilot_business" | "copilot_for_business" => Some(1_900.0),
+        "pro_plus"
+        | "pro+"
+        | "individual_pro_plus"
+        | "enterprise"
+        | "copilot_enterprise"
+        | "copilot_for_enterprise" => Some(3_900.0),
+        "max" | "individual_max" | "copilot_max" => Some(10_000.0),
+        _ => None,
+    }
+}
+
 /// `individual_pro` -> `Individual Pro`, `business` -> `Business`.
 fn titleize_plan(s: &str) -> String {
     s.split(['_', ' ', '-'])
@@ -824,6 +924,137 @@ mod tests {
         }}});
         let s = parse(&v);
         assert!(!s.ok, "non-finite percentage must not produce a usage figure");
+    }
+
+    #[test]
+    fn parses_token_based_business_ai_credits() {
+        // Mirrors the live `/copilot_internal/user` response for a Business
+        // seat on token-based billing: `entitlement: 0` + `unlimited: true`
+        // alongside `credits_used: 77` and `token_based_billing: true`.
+        let v = json!({
+            "copilot_plan": "business",
+            "access_type_sku": "copilot_for_business_seat_quota",
+            "token_based_billing": true,
+            "organization_login_list": ["CodeStackSJ"],
+            "organization_list": [{ "login": "CodeStackSJ", "name": "CodeStack" }],
+            "cli_enabled": true,
+            "copilot_app_enabled": true,
+            "quota_reset_date": "2027-01-01",
+            "quota_reset_date_utc": "2027-01-01T00:00:00.000Z",
+            "quota_snapshots": {
+                "premium_interactions": {
+                    "credits_used": 77,
+                    "token_based_billing": true,
+                    "overage_permitted": true,
+                    "overage_count": 0,
+                    "entitlement": 0,
+                    "remaining": 0,
+                    "unlimited": true,
+                    "percent_remaining": 100.0
+                }
+            }
+        });
+        let s = parse(&v);
+        assert!(s.ok);
+        // 77 / 1900 = 4.0526% -> "4% used", meter pct rounded to 4.1
+        assert_eq!(s.primary, "4% used");
+        assert_eq!(s.secondary, "1.8K of 1.9K left · resets 2027-01-01");
+        assert!(s.detail.iter().any(|d| d.label == "Plan" && d.value == "Business"));
+        assert!(s.detail.iter().any(|d| d.label == "Organization" && d.value == "CodeStackSJ"));
+        assert!(s
+            .detail
+            .iter()
+            .any(|d| d.label == "AI credits" && d.value == "77 / 1.9K" && d.pct == Some(4.1) && d.status == Some("ok")));
+        assert!(s.detail.iter().any(|d| d.label == "Resets" && d.value == "2027-01-01"));
+        assert!(s.detail.iter().any(|d| d.label == "Overage" && d.value == "0"));
+        assert!(s
+            .detail
+            .iter()
+            .any(|d| d.label == "Capabilities" && d.value == "CLI · Copilot app"));
+    }
+
+    #[test]
+    fn token_based_plan_allowances_match_published_tiers() {
+        for (plan, expected_limit) in [
+            ("individual_pro", "1.0K"),
+            ("business", "1.9K"),
+            ("pro_plus", "3.9K"),
+            ("enterprise", "3.9K"),
+            ("max", "10K"),
+        ] {
+            let v = json!({
+                "copilot_plan": plan,
+                "token_based_billing": true,
+                "quota_reset_date": "2027-01-01",
+                "quota_snapshots": {
+                    "premium_interactions": {
+                        "credits_used": 500,
+                        "entitlement": 0,
+                        "remaining": 0,
+                        "unlimited": true
+                    }
+                }
+            });
+            let s = parse(&v);
+            assert!(s.ok, "plan {plan} should parse cleanly");
+            assert!(
+                s.detail
+                    .iter()
+                    .any(|d| d.label == "AI credits" && d.value == format!("500 / {expected_limit}")),
+                "plan {plan} expected limit {expected_limit}, got {:?}",
+                s.detail
+            );
+        }
+    }
+
+    #[test]
+    fn token_based_prefers_positive_entitlement_and_clamps_overage() {
+        let v = json!({
+            "copilot_plan": "business",
+            "token_based_billing": true,
+            "quota_snapshots": {
+                "premium_interactions": {
+                    "credits_used": 2500,
+                    "entitlement": 2000,
+                    "unlimited": false
+                }
+            }
+        });
+        let s = parse(&v);
+        assert!(s.ok);
+        assert_eq!(s.primary, "100% used");
+        assert_eq!(s.secondary, "0 of 2.0K left");
+        assert!(s.detail.iter().any(|d| {
+            d.label == "AI credits"
+                && d.value == "2.5K / 2.0K"
+                && d.pct == Some(100.0)
+                && d.status == Some("danger")
+        }));
+    }
+
+    #[test]
+    fn token_based_unknown_plan_degrades_gracefully() {
+        let v = json!({
+            "copilot_plan": "free",
+            "token_based_billing": true,
+            "quota_reset_date": "2027-01-01",
+            "quota_snapshots": {
+                "premium_interactions": {
+                    "credits_used": 42,
+                    "entitlement": 0,
+                    "unlimited": true
+                }
+            }
+        });
+        let s = parse(&v);
+        assert!(s.ok);
+        assert_eq!(s.primary, "42 used");
+        assert_eq!(s.secondary, "Free · resets 2027-01-01");
+        assert!(s
+            .detail
+            .iter()
+            .any(|d| d.label == "AI credits" && d.value == "42 used" && d.pct.is_none()));
+        assert!(s.detail.iter().any(|d| d.label == "Resets" && d.value == "2027-01-01"));
     }
 
     #[test]
