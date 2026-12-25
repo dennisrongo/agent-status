@@ -19,6 +19,7 @@
 <p align="center">
   <a href="https://github.com/dennisrongo/agent-status/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/dennisrongo/agent-status?label=release&color=2ea043"></a>
   <a href="https://github.com/dennisrongo/agent-status/actions/workflows/unit-tests.yml"><img alt="Unit tests" src="https://github.com/dennisrongo/agent-status/actions/workflows/unit-tests.yml/badge.svg?branch=main"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-2ea043"></a>
   <img alt="macOS and Windows" src="https://img.shields.io/badge/macOS_%C2%B7_Windows-555555">
   <img alt="Built with Tauri 2 and Rust" src="https://img.shields.io/badge/Tauri_2-Rust-24C8DB?logo=tauri&logoColor=white">
 </p>
@@ -122,6 +123,10 @@ You need Node.js and Rust. The code is a thin React front end on a Rust back end
 | [Releasing](docs/RELEASE.md) | Signing, notarization and auto-updates |
 
 Found a bug or missing a provider? [Open an issue](https://github.com/dennisrongo/agent-status/issues).
+
+## License
+
+[MIT](LICENSE)
 
 ---
 
