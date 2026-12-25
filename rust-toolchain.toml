@@ -1,15 +1,9 @@
-# Pinned on purpose -- do not bump casually.
+# The newest stable Rust. Pinned to 1.99.1 until 2026-12-25: Cargo 1.100 changed
+# the build-dir layout (build/<pkg>/<hash>/out), and tauri-build before 2.7
+# copied the sidecar into build/ on it ("Is a directory" on macOS and Linux).
+# Cargo.lock has tauri-build 2.7.1, which handles both layouts; don't go below.
 #
-# Cargo 1.100 changed the build-dir layout (build/<pkg>/<hash>/out), and
-# tauri-build 2.6.3 -- the newest stable 2.x -- finds the target dir a fixed
-# three levels above OUT_DIR. On 1.100+ it therefore copies the sidecar into
-# build/, where the copy target is the agent-status-mcp package's own
-# directory: the build script panics ("Is a directory" on macOS and Linux).
-# 1.99.1 is the last release before that change.
-#
-# Lift the pin only once a tauri-build release handles the new layout. CI
-# reads this file (.github/workflows/unit-tests.yml). A pinned toolchain has
-# its own targets: on macOS run `rustup target add x86_64-apple-darwin` from
-# the repo before a universal build.
+# CI reads this file (.github/workflows/unit-tests.yml). On macOS run
+# `rustup target add x86_64-apple-darwin` before a universal build.
 [toolchain]
-channel = "1.99.1"
+channel = "stable"
