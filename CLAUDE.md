@@ -127,7 +127,7 @@ Both new scanners are on the refresh path, so they read only the newest `MAX_PRO
 
 ### Estimated vs. live data
 
-Read [docs/RELEASE.md](docs/RELEASE.md) and the README's data-source table, but the core distinction: Claude **token usage** is exact (parsed from `~/.claude/projects/**/*.jsonl`), but the **"% left" ceilings** are estimates derived from an editable plan tier (Pro / Max 5× / Max 20×) in `scanner` — there's no public subscription-quota API. Turning on "live Claude" reads the Claude Code OAuth token to show the same numbers `/usage` shows. Costs are derived from hardcoded per-model pricing in `scanner::price()`.
+Read [docs/RELEASE.md](docs/RELEASE.md) and [docs/DATA-SOURCES.md](docs/DATA-SOURCES.md), but the core distinction: Claude **token usage** is exact (parsed from `~/.claude/projects/**/*.jsonl`), but the **"% left" ceilings** are estimates derived from an editable plan tier (Pro / Max 5× / Max 20×) in `scanner` — there's no public subscription-quota API. Turning on "live Claude" reads the Claude Code OAuth token to show the same numbers `/usage` shows. Costs are derived from hardcoded per-model pricing in `scanner::price()`.
 
 ### Vendors
 
