@@ -125,9 +125,25 @@ Token/cost figures are rendered to strings **in Rust** (`tokensText` / `costText
 
 Both new scanners are on the refresh path, so they read only the newest `MAX_PROVIDER_ROWS` sessions per provider and prefilter lines by substring before parsing JSON. Copilot event logs run to megabytes; keep the cheap path cheap.
 
+**The Claude read is incremental.** Those logs dwarf every other local source — a busy week runs to 10 GB — and reading them in full on every tick made each refresh take ~9 s. `scan_default` keeps a process-wide `ScanCache` ([`scanner/claude.rs`](src-tauri/src/scanner/claude.rs)) of how far it got into each file: an unchanged file costs a `stat`, a grown one is read from where the last scan stopped, and a first read is split across up to 8 threads (measured on that 10 GB corpus: ~1 s for the first scan). The result has to be *exactly* what a full read gives, and three rules keep it so — the tests diff the two paths, so a change that breaks one fails loudly:
+
+- Records come back in **file order, lines in order**. The cross-file dedupe and every floating-point sum depend on it; never sort, merge or filter them in the reader.
+- A line takes the typed fast path (`UsageLine`) only if it is the plain shape. Anything else — a float token count, an escaped id, a duplicate key, nesting past serde_json's recursion limit — falls through to the original `serde_json::Value` read, which stays the definition of what a line means.
+- Only *finished* lines are cached. A trailing line with no `\n` yet is re-read next time, never appended to, and a cached prefix is only continued when the bytes at the start of the file and just before the read position still match (a file rewritten under its name).
+
+One deliberate difference from the old read: a line that isn't valid UTF-8 is skipped on its own. The reader works in bytes and never validates a whole file, so one bad byte — a multi-byte character cut off mid-write — no longer drops every session that shares its log.
+
+`scan_roots` remains a full, stateless scan for tests. Lines are read as bytes everywhere through [`scanner/reader.rs`](src-tauri/src/scanner/reader.rs) — no `String` per line — so don't bring `read_to_string` back on this path. To time a first and a repeat refresh on a real machine: `cargo test --release --lib real_logs_cold_then_warm -- --ignored --nocapture` (with the sidecar and `dist/` staged first, as in CI).
+
+**The other readers remember whole files.** Kimi, Copilot and Codex go through the same `ScanCache`: each log's parse is kept under its length and mtime ([`scanner/memo.rs`](src-tauri/src/scanner/memo.rs)), so an unchanged file costs one `stat` and a finished rollout or event log is never read twice (measured on the same machine: Codex 69 → 3 ms, Copilot 41 → 14 ms, Kimi 56 → 8 ms; a whole repeat refresh ~60 ms). Which folders exist comes from one directory listing each ([`scanner/files.rs`](src-tauri/src/scanner/files.rs)) rather than a glob, which opens and enumerates every folder — the Copilot CLI leaves over a thousand behind that hold no log. Three rules:
+
+- Only memo a read that depends on nothing but the file's bytes. A Codex rollout with no timestamps is stamped with the clock, so it is deliberately not kept.
+- Every reader brackets its work with `begin_pass` / `end_pass`, which drops whatever the scan has stopped looking at. A rollout that has left the 7-day window must not stay in memory forever.
+- Don't memo *whether a folder holds a log* against the folder's own mtime. On NTFS a directory listing reports a subfolder's mtime stale, so a log arriving in an existing folder would never be seen; the lookup is made every time.
+
 ### Estimated vs. live data
 
-Read [docs/RELEASE.md](docs/RELEASE.md) and the README's data-source table, but the core distinction: Claude **token usage** is exact (parsed from `~/.claude/projects/**/*.jsonl`), but the **"% left" ceilings** are estimates derived from an editable plan tier (Pro / Max 5× / Max 20×) in `scanner` — there's no public subscription-quota API. Turning on "live Claude" reads the Claude Code OAuth token to show the same numbers `/usage` shows. Costs are derived from hardcoded per-model pricing in `scanner::price()`.
+Read [docs/RELEASE.md](docs/RELEASE.md) and [docs/DATA-SOURCES.md](docs/DATA-SOURCES.md), but the core distinction: Claude **token usage** is exact (parsed from `~/.claude/projects/**/*.jsonl`), but the **"% left" ceilings** are estimates derived from an editable plan tier (Pro / Max 5× / Max 20×) in `scanner` — there's no public subscription-quota API. Turning on "live Claude" reads the Claude Code OAuth token to show the same numbers `/usage` shows. Costs are derived from hardcoded per-model pricing in `scanner::price()`.
 
 ### Vendors
 

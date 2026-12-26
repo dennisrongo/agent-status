@@ -13,13 +13,29 @@
 //! Alibaba has no local coding-session log at all (the `bl` CLI is a one-shot
 //! API client), so it contributes vendor-side quota but no rows.
 //!
+//! The Claude logs dwarf everything else a CLI writes — a busy week runs to
+//! 10 GB — so they are not re-read on every refresh. `scan_default` keeps a
+//! process-wide [`ScanCache`] of how far it got into each file and reads
+//! only what was appended since; the result is exactly what a full read
+//! gives (see `claude` for how that is guaranteed). The Kimi, Copilot and
+//! Codex readers keep what they parsed from each unchanged file in the same
+//! cache (`memo`), and find their logs through directory listings rather
+//! than globs (`files`). `scan_roots` stays the full, stateless read.
+//!
 //! All file I/O here is synchronous; callers must run it via
 //! `tokio::task::spawn_blocking` from async commands.
 
+mod claude;
+mod files;
+mod memo;
+mod reader;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use chrono::{DateTime, Datelike, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use memo::Memos;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -243,21 +259,23 @@ pub struct CodexWeek {
 
 // ---------- Internal record ----------
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Record {
     dt: DateTime<Utc>,
     tokens: u64,
     cost: f64,
     is_opus: bool,
     family: &'static str,
-    session_id: String,
-    project: String,
+    /// Shared rather than copied: every line of a session repeats it.
+    session_id: Arc<str>,
+    /// Shared per project directory.
+    project: Arc<str>,
 }
 
 struct SessionAgg {
     tokens: u64,
     cost: f64,
-    project: String,
+    project: Arc<str>,
     last: DateTime<Utc>,
     family: &'static str,
 }
@@ -465,10 +483,46 @@ impl ScanRoots {
     }
 }
 
-/// Scan using the real home directory and the current time.
+/// What the last scan already read, so the next one only reads what the CLIs
+/// have written since. Opaque outside the scanner; create one with
+/// `Default`, and don't share one between concurrent scans.
+#[derive(Default)]
+pub(crate) struct ScanCache {
+    /// Kept apart from `logs`: the Claude records are borrowed from here for
+    /// as long as a snapshot is being built, and the other readers go on
+    /// using their own memos meanwhile.
+    claude: claude::ClaudeCache,
+    logs: LogCache,
+}
+
+/// What the Kimi, Copilot and Codex readers remember between scans.
+#[derive(Default)]
+struct LogCache {
+    kimi: KimiCache,
+    copilot: CopilotCache,
+    codex: CodexCache,
+}
+
+/// The process-wide cache behind [`scan_default`]. `collect()` runs every
+/// scan behind `CollectLock`, so scans never overlap; the mutex only makes
+/// that a guarantee rather than an assumption.
+static SCAN_CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
+
+fn process_cache() -> MutexGuard<'static, ScanCache> {
+    SCAN_CACHE
+        .get_or_init(|| Mutex::new(ScanCache::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Scan using the real home directory and the current time. Reads the Claude
+/// logs incrementally: the first call reads them all, and each later one only
+/// what the CLI has appended since.
 pub fn scan_default(plan: &str) -> Result<UsageSnapshot, ScanError> {
     let home = dirs::home_dir().ok_or(ScanError::NoHome)?;
-    Ok(scan_roots(&ScanRoots::for_home(&home), plan, Utc::now()))
+    let roots = ScanRoots::for_home(&home);
+    let mut cache = process_cache();
+    Ok(scan_roots_cached(&mut cache, &roots, plan, Utc::now()))
 }
 
 /// Claude + GLM only. Kept as the narrow entry point for tests that don't
@@ -490,95 +544,56 @@ pub fn scan(
     )
 }
 
-/// Pure-ish scan over explicit roots and clock — used by tests.
+/// Full scan over explicit roots and clock — used by tests, and the
+/// definition of what [`scan_roots_cached`] has to reproduce.
 pub fn scan_roots(roots: &ScanRoots, plan: &str, now: DateTime<Utc>) -> UsageSnapshot {
-    let claude_root = roots.claude.as_path();
-    let mut records: Vec<Record> = Vec::new();
-    let files = find_jsonl(claude_root);
-    let files_scanned = files.len();
+    scan_roots_cached(&mut ScanCache::default(), roots, plan, now)
+}
 
+/// Scan over explicit roots and clock, reading the Claude logs through
+/// `cache`: what it already holds for an unchanged file is reused, and a file
+/// that grew is read only from where the last scan stopped.
+pub(crate) fn scan_roots_cached(
+    cache: &mut ScanCache,
+    roots: &ScanRoots,
+    plan: &str,
+    now: DateTime<Utc>,
+) -> UsageSnapshot {
     // Claude Code writes the same assistant message into multiple JSONL files
     // when a session is resumed, compacted, or forked into a sidechain. Counting
     // every line double-counts those tokens (≈40% inflation in practice), so we
     // dedupe on the API's stable identity — `message.id` + `requestId` — the same
     // key ccusage uses. Records missing both ids are always kept.
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-
-    for fp in &files {
-        let project = fp
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let Ok(content) = std::fs::read_to_string(fp) else { continue };
-        for line in content.lines() {
-            if !line.contains("\"usage\"") {
+    let ScanCache {
+        claude: claude_cache,
+        logs,
+    } = cache;
+    let parsed = claude::read_records(roots.claude.as_path(), claude_cache);
+    let mut seen: HashSet<(Arc<str>, Arc<str>)> = HashSet::with_capacity(parsed.len());
+    let mut records: Vec<&Record> = Vec::with_capacity(parsed.len());
+    for cached in parsed.iter() {
+        // Skip a record we've already counted under a different file. Only
+        // dedupe when both ids are present, mirroring ccusage.
+        if let Some(key) = &cached.key {
+            if !seen.contains(key) {
+                seen.insert(key.clone());
+            } else {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            let msg = &v["message"];
-            let usage = &msg["usage"];
-            if usage.is_null() {
-                continue;
-            }
-            let Some(ts) = v["timestamp"].as_str() else { continue };
-            let Ok(dt) = DateTime::parse_from_rfc3339(ts) else { continue };
-            let dt = dt.with_timezone(&Utc);
-
-            // Skip a record we've already counted under a different file. Only
-            // dedupe when both ids are present, mirroring ccusage.
-            if let (Some(id), Some(req)) = (msg["id"].as_str(), v["requestId"].as_str()) {
-                if !seen.insert((id.to_string(), req.to_string())) {
-                    continue;
-                }
-            }
-
-            let model = msg["model"].as_str().unwrap_or("");
-            let family = family_of(model);
-            let tin = usage["input_tokens"].as_u64().unwrap_or(0);
-            let tout = usage["output_tokens"].as_u64().unwrap_or(0);
-            let tcw = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-            let tcr = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-            let tokens = tin + tout + tcw + tcr;
-
-            let p = price(family);
-            let cost = (tin as f64 * p.input
-                + tout as f64 * p.output
-                + tcw as f64 * p.cache_write
-                + tcr as f64 * p.cache_read)
-                / 1e6;
-
-            let session_id = v["sessionId"].as_str().unwrap_or("?").to_string();
-
-            records.push(Record {
-                dt,
-                tokens,
-                cost,
-                is_opus: family == "opus",
-                family,
-                session_id,
-                project: project.clone(),
-            });
         }
+        records.push(&cached.record);
     }
 
-    build_snapshot(records, files_scanned, roots, plan, now)
-}
-
-fn find_jsonl(root: &Path) -> Vec<PathBuf> {
-    let pattern = format!("{}/**/*.jsonl", root.to_string_lossy());
-    match glob::glob(&pattern) {
-        Ok(paths) => paths.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
-    }
+    build_snapshot(records, parsed.found(), roots, plan, now, logs)
 }
 
 fn build_snapshot(
-    records: Vec<Record>,
+    records: Vec<&Record>,
     files_scanned: usize,
     roots: &ScanRoots,
     plan: &str,
     now: DateTime<Utc>,
+    logs: &mut LogCache,
 ) -> UsageSnapshot {
     let zai_root = roots.zai.as_path();
     // ---- windows ----
@@ -652,36 +667,39 @@ fn build_snapshot(
     };
 
     // ---- per-day week chart (7 days incl. today) ----
-    let mut day_tokens: HashMap<String, u64> = HashMap::new();
-    let mut day_cost: HashMap<String, f64> = HashMap::new();
+    // Keyed by date, not by a formatted string: this runs once per record,
+    // and formatting and allocating a key for each was the largest cost left
+    // once the logs stopped being re-read on every refresh.
+    let mut day_tokens: HashMap<NaiveDate, u64> = HashMap::new();
+    let mut day_cost: HashMap<NaiveDate, f64> = HashMap::new();
     for r in &records {
-        let key = r.dt.format("%Y-%m-%d").to_string();
-        *day_tokens.entry(key.clone()).or_insert(0) += r.tokens;
+        let key = r.dt.date_naive();
+        *day_tokens.entry(key).or_insert(0) += r.tokens;
         *day_cost.entry(key).or_insert(0.0) += r.cost;
     }
     let today = now.date_naive();
     let mut week: Vec<WeekDay> = Vec::with_capacity(7);
+    let mut week_day_toks = [0u64; 7];
     let mut week_max = 1u64;
     let mut week_tokens_total = 0u64;
     let mut week_cost_total = 0.0;
-    for i in (0..7).rev() {
+    for (n, i) in (0..7).rev().enumerate() {
         let d = today - chrono::Days::new(i);
-        let key = d.format("%Y-%m-%d").to_string();
-        let toks = *day_tokens.get(&key).unwrap_or(&0);
-        let cost = *day_cost.get(&key).unwrap_or(&0.0);
+        let toks = *day_tokens.get(&d).unwrap_or(&0);
+        let cost = *day_cost.get(&d).unwrap_or(&0.0);
         week_tokens_total += toks;
         week_cost_total += cost;
         week_max = week_max.max(toks);
+        week_day_toks[n] = toks;
         week.push(WeekDay {
             day: weekday_abbr(d.weekday().num_days_from_monday()),
-            date: key,
+            date: d.format("%Y-%m-%d").to_string(),
             tok_fmt: fmt_tokens(toks as f64),
             cost_fmt: fmt_cost(cost),
             bar_pct: 0, // filled below once max is known
         });
     }
-    for w in week.iter_mut() {
-        let toks = day_tokens.get(&w.date).copied().unwrap_or(0);
+    for (w, toks) in week.iter_mut().zip(week_day_toks) {
         w.bar_pct = ((toks as f64 / week_max as f64) * 100.0).round() as u32;
     }
 
@@ -721,20 +739,28 @@ fn build_snapshot(
     // provider can actually report differs — see `scan_kimi` / `scan_copilot`
     // for the per-provider caveats — so token and cost figures are rendered to
     // strings here and an em dash stands in for anything unavailable.
-    let mut sessions: HashMap<String, SessionAgg> = HashMap::new();
+    // Not `entry()`: that clones the key for every record, and nearly every
+    // record belongs to a session already on the map.
+    let mut sessions: HashMap<Arc<str>, SessionAgg> = HashMap::new();
     for r in &records {
-        let agg = sessions.entry(r.session_id.clone()).or_insert(SessionAgg {
-            tokens: 0,
-            cost: 0.0,
-            project: r.project.clone(),
-            last: r.dt,
-            family: r.family,
-        });
-        agg.tokens += r.tokens;
-        agg.cost += r.cost;
-        if r.dt > agg.last {
-            agg.last = r.dt;
-            agg.family = r.family;
+        if let Some(agg) = sessions.get_mut(&*r.session_id) {
+            agg.tokens += r.tokens;
+            agg.cost += r.cost;
+            if r.dt > agg.last {
+                agg.last = r.dt;
+                agg.family = r.family;
+            }
+        } else {
+            sessions.insert(
+                r.session_id.clone(),
+                SessionAgg {
+                    tokens: r.tokens,
+                    cost: r.cost,
+                    project: r.project.clone(),
+                    last: r.dt,
+                    family: r.family,
+                },
+            );
         }
     }
     let session_count = sessions.len();
@@ -742,7 +768,7 @@ fn build_snapshot(
     // Cap the rows each provider contributes to the most-recent N. The list is
     // scrollable, not infinite — a long history would otherwise render an
     // unbounded DOM. The GLM summary row is added afterward and always kept.
-    let mut claude: Vec<(&String, &SessionAgg)> = sessions.iter().collect();
+    let mut claude: Vec<(&Arc<str>, &SessionAgg)> = sessions.iter().collect();
     claude.sort_by(|a, b| b.1.last.cmp(&a.1.last));
 
     // Each row carries the instant used for ordering, so rows from different
@@ -788,11 +814,11 @@ fn build_snapshot(
     }
 
     // ---- Kimi Code, Copilot, Grok, Codex ----
-    let kimi = scan_kimi(roots.kimi.as_path());
-    let copilot = scan_copilot(roots.copilot.as_path());
+    let kimi = scan_kimi(roots.kimi.as_path(), &mut logs.kimi);
+    let copilot = scan_copilot(roots.copilot.as_path(), &mut logs.copilot);
     let (grok, grok_turns, grok_week_sessions) = scan_grok(roots.grok.as_path(), now);
     let (codex, codex_turns, codex_rate, codex_week_sessions) =
-        scan_codex(roots.codex.as_path(), now);
+        scan_codex(roots.codex.as_path(), now, &mut logs.codex);
     let kimi_total = ProviderTotals::of(&kimi);
     let copilot_total = ProviderTotals::of(&copilot);
     let grok_total = ProviderTotals::of(&grok);
@@ -950,10 +976,32 @@ pub(crate) fn weekday_abbr(num_from_monday: u32) -> String {
 // ---------- Kimi Code ----------
 
 /// Per-turn token usage the Kimi Code CLI writes to a session's wire log.
+#[derive(Clone)]
 struct KimiUsage {
     tokens: u64,
     model: String,
     at: DateTime<Utc>,
+}
+
+/// What the reader takes from one session's `state.json`.
+#[derive(Clone)]
+struct KimiState {
+    updated: DateTime<Utc>,
+    id: String,
+    cwd: String,
+}
+
+/// What the Kimi reader remembers between scans.
+///
+/// `state.json` is the one file on the refresh path that a CLI rewrites in
+/// place, so a memo can outlast a write that leaves the same length within
+/// the same clock tick. Of the fields read here only `updatedAt` can do that
+/// — `archived` changes length and `id`/`cwd` never change — so the most a
+/// stale memo costs is a session ordered by a timestamp a few ms old.
+#[derive(Default)]
+struct KimiCache {
+    states: Memos<Option<KimiState>>,
+    wires: Memos<Vec<KimiUsage>>,
 }
 
 /// Read the most-recent Kimi Code sessions from the CLI's local session store.
@@ -967,36 +1015,35 @@ struct KimiUsage {
 ///
 /// Wire logs run to hundreds of KB, so only the newest sessions (by
 /// `state.json`'s `updatedAt`) are opened — the rest are capped away anyway.
-fn scan_kimi(root: &Path) -> Vec<(DateTime<Utc>, SessionRow)> {
-    let pattern = format!("{}/sessions/*/session_*/state.json", root.to_string_lossy());
-    let states: Vec<PathBuf> = match glob::glob(&pattern) {
-        Ok(p) => p.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
-    };
+fn scan_kimi(root: &Path, cache: &mut KimiCache) -> Vec<(DateTime<Utc>, SessionRow)> {
+    cache.states.begin_pass();
+    cache.wires.begin_pass();
 
-    // (updated_at, session_dir, id, cwd) for each readable state file.
+    // (updated_at, session_dir, id, cwd) for each usable state file.
     let mut candidates: Vec<(DateTime<Utc>, PathBuf, String, String)> = Vec::new();
-    for sp in &states {
-        let Ok(raw) = std::fs::read_to_string(sp) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
-        if v["archived"].as_bool().unwrap_or(false) {
-            continue;
+    for (workdir, _) in files::subdirs(&root.join("sessions")) {
+        for (dir, _) in files::subdirs(&workdir) {
+            // `<root>/sessions/wd_<name>_<hash>/session_<uuid>/`
+            if !dir
+                .file_name()
+                .map_or(false, |name| name.to_string_lossy().starts_with("session_"))
+            {
+                continue;
+            }
+            let state = dir.join("state.json");
+            let Some(stamp) = files::stamp_of(&state) else { continue };
+            let state =
+                memo::remembered(&mut cache.states, &state, stamp, || read_kimi_state(&state));
+            let Some(state) = state else { continue };
+            candidates.push((state.updated, dir, state.id, state.cwd));
         }
-        let updated = v["updatedAt"]
-            .as_i64()
-            .or_else(|| v["createdAt"].as_i64())
-            .and_then(DateTime::from_timestamp_millis);
-        let Some(updated) = updated else { continue };
-        let Some(dir) = sp.parent() else { continue };
-        let id = v["id"].as_str().unwrap_or_default().to_string();
-        let cwd = v["cwd"].as_str().unwrap_or_default().to_string();
-        candidates.push((updated, dir.to_path_buf(), id, cwd));
     }
+    cache.states.end_pass();
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut rows = Vec::new();
     for (updated, dir, id, cwd) in candidates.into_iter().take(MAX_PROVIDER_ROWS) {
-        let usage = read_kimi_usage(&dir);
+        let usage = read_kimi_usage(&dir, &mut cache.wires);
         let tokens: u64 = usage.iter().map(|u| u.tokens).sum();
         // Order by real activity when the wire logs have any; `updatedAt` also
         // moves for non-LLM edits (title changes, archiving).
@@ -1028,48 +1075,74 @@ fn scan_kimi(root: &Path) -> Vec<(DateTime<Utc>, SessionRow)> {
             },
         ));
     }
+    cache.wires.end_pass();
     rows
 }
 
-/// Sum `usage.record` events across every agent's wire log in one session dir.
-fn read_kimi_usage(session_dir: &Path) -> Vec<KimiUsage> {
-    let pattern = format!("{}/agents/*/wire.jsonl", session_dir.to_string_lossy());
-    let wires: Vec<PathBuf> = match glob::glob(&pattern) {
-        Ok(p) => p.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
-    };
-    let mut out = Vec::new();
-    for wire in &wires {
-        for line in read_lines(wire) {
-            // Cheap reject before the JSON parse — usage records are a small
-            // fraction of a wire log's lines.
-            if !line.contains("\"usage.record\"") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            if v["type"].as_str() != Some("usage.record") {
-                continue;
-            }
-            let u = &v["usage"];
-            let tokens = u["inputOther"].as_u64().unwrap_or(0)
-                + u["inputCacheRead"].as_u64().unwrap_or(0)
-                + u["inputCacheCreation"].as_u64().unwrap_or(0)
-                + u["output"].as_u64().unwrap_or(0);
-            let Some(at) = v["time"].as_i64().and_then(DateTime::from_timestamp_millis) else {
-                continue;
-            };
-            // Models are reported namespaced (`kimi-code/k3`); the badge wants
-            // the bare name.
-            let model = v["model"]
-                .as_str()
-                .unwrap_or("")
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .to_string();
-            out.push(KimiUsage { tokens, model, at });
-        }
+/// What the reader needs from one session's `state.json`. `None` when the
+/// file can't be read or parsed, the session is archived, or it has no
+/// timestamp to be ordered by.
+fn read_kimi_state(path: &Path) -> Option<KimiState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let v = serde_json::from_str::<Value>(&raw).ok()?;
+    if v["archived"].as_bool().unwrap_or(false) {
+        return None;
     }
+    let updated = v["updatedAt"]
+        .as_i64()
+        .or_else(|| v["createdAt"].as_i64())
+        .and_then(DateTime::from_timestamp_millis)?;
+    Some(KimiState {
+        updated,
+        id: v["id"].as_str().unwrap_or_default().to_string(),
+        cwd: v["cwd"].as_str().unwrap_or_default().to_string(),
+    })
+}
+
+/// Sum `usage.record` events across every agent's wire log in one session dir.
+fn read_kimi_usage(session_dir: &Path, cache: &mut Memos<Vec<KimiUsage>>) -> Vec<KimiUsage> {
+    let mut out = Vec::new();
+    for (agent, _) in files::subdirs(&session_dir.join("agents")) {
+        let wire = agent.join("wire.jsonl");
+        let Some(stamp) = files::stamp_of(&wire) else { continue };
+        out.extend(memo::remembered(cache, &wire, stamp, || read_kimi_wire(&wire)));
+    }
+    out
+}
+
+/// The `usage.record` events in one agent's wire log.
+fn read_kimi_wire(path: &Path) -> Vec<KimiUsage> {
+    let usage_record = memchr::memmem::Finder::new(b"\"usage.record\"");
+    let mut out = Vec::new();
+    reader::for_each_line(path, |line| {
+        // Cheap reject before the JSON parse — usage records are a small
+        // fraction of a wire log's lines.
+        if usage_record.find(line).is_none() {
+            return;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+        if v["type"].as_str() != Some("usage.record") {
+            return;
+        }
+        let u = &v["usage"];
+        let tokens = u["inputOther"].as_u64().unwrap_or(0)
+            + u["inputCacheRead"].as_u64().unwrap_or(0)
+            + u["inputCacheCreation"].as_u64().unwrap_or(0)
+            + u["output"].as_u64().unwrap_or(0);
+        let Some(at) = v["time"].as_i64().and_then(DateTime::from_timestamp_millis) else {
+            return;
+        };
+        // Models are reported namespaced (`kimi-code/k3`); the badge wants
+        // the bare name.
+        let model = v["model"]
+            .as_str()
+            .unwrap_or("")
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        out.push(KimiUsage { tokens, model, at });
+    });
     out
 }
 
@@ -1099,69 +1172,51 @@ fn kimi_short_id(id: &str, dir: &Path) -> String {
 /// must not be summed; older builds restart the counters from zero, so the
 /// final snapshot can be *lower* than an earlier one. Taking the maximum is
 /// correct for the first case and recovers the real peak in the second.
-fn scan_copilot(root: &Path) -> Vec<(DateTime<Utc>, SessionRow)> {
-    let pattern = format!("{}/session-state/*/events.jsonl", root.to_string_lossy());
-    let mut logs: Vec<PathBuf> = match glob::glob(&pattern) {
-        Ok(p) => p.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
-    };
+/// What one session's event log says once it has been read through.
+#[derive(Clone)]
+struct CopilotLog {
+    cwd: String,
+    model: String,
+    /// The newest event's own timestamp.
+    last: Option<DateTime<Utc>>,
+    tokens: Option<u64>,
+    premium: Option<f64>,
+}
+
+/// What the Copilot reader remembers between scans.
+#[derive(Default)]
+struct CopilotCache {
+    logs: Memos<CopilotLog>,
+}
+
+fn scan_copilot(root: &Path, cache: &mut CopilotCache) -> Vec<(DateTime<Utc>, SessionRow)> {
+    cache.logs.begin_pass();
+
+    // One listing of `session-state`, then one lookup per session folder. The
+    // CLI leaves hundreds of folders behind that hold no log, and a glob
+    // opens and enumerates every one of them to find that out; a lookup
+    // doesn't open anything.
+    let mut logs: Vec<(PathBuf, files::Stamp)> = Vec::new();
+    for (dir, _) in files::subdirs(&root.join("session-state")) {
+        let log = dir.join("events.jsonl");
+        // No log here, or not something that can be read as a file.
+        let Some(stamp) = files::stamp_of(&log) else { continue };
+        logs.push((log, stamp));
+    }
     // Newest first by file mtime so the cap keeps the interesting sessions;
     // the authoritative instant still comes from the events themselves.
-    logs.sort_by_key(|p| {
-        std::cmp::Reverse(
-            std::fs::metadata(p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        )
-    });
+    logs.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.modified_secs()));
 
     let mut rows = Vec::new();
-    for log in logs.into_iter().take(MAX_PROVIDER_ROWS) {
-        let mut cwd = String::new();
-        let mut model = String::new();
-        let mut last: Option<DateTime<Utc>> = None;
-        let mut tokens: Option<u64> = None;
-        let mut premium: Option<f64> = None;
-
-        for line in read_lines(&log) {
-            // Event logs reach single-digit MB and are re-read on every
-            // refresh, so the timestamp — needed from every line — is pulled
-            // out by substring scan and only the handful of `session.*` lines
-            // are handed to the JSON parser.
-            if let Some(ts) = extract_timestamp(&line) {
-                last = Some(match last {
-                    Some(prev) if prev > ts => prev,
-                    _ => ts,
-                });
-            }
-            if !line.contains("\"type\":\"session.") {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            let data = &v["data"];
-            match v["type"].as_str() {
-                Some("session.start") | Some("session.resume") => {
-                    if let Some(c) = data["context"]["cwd"].as_str() {
-                        cwd = c.to_string();
-                    }
-                    if let Some(m) = data["selectedModel"].as_str() {
-                        model = m.to_string();
-                    }
-                }
-                Some("session.shutdown") => {
-                    if let Some(t) = copilot_shutdown_tokens(data) {
-                        tokens = Some(tokens.map_or(t, |prev: u64| prev.max(t)));
-                    }
-                    if let Some(p) = data["totalPremiumRequests"].as_f64() {
-                        premium = Some(premium.map_or(p, |prev: f64| prev.max(p)));
-                    }
-                }
-                _ => {}
-            }
-        }
+    for (log, stamp) in logs.into_iter().take(MAX_PROVIDER_ROWS) {
+        let read = memo::remembered(&mut cache.logs, &log, stamp, || read_copilot_log(&log));
+        let CopilotLog {
+            cwd,
+            model,
+            last,
+            tokens,
+            premium,
+        } = read;
 
         let Some(last) = last else { continue };
         let id = log
@@ -1193,7 +1248,56 @@ fn scan_copilot(root: &Path) -> Vec<(DateTime<Utc>, SessionRow)> {
             },
         ));
     }
+    cache.logs.end_pass();
     rows
+}
+
+/// Read one session's event log through, once.
+fn read_copilot_log(path: &Path) -> CopilotLog {
+    let mut log = CopilotLog {
+        cwd: String::new(),
+        model: String::new(),
+        last: None,
+        tokens: None,
+        premium: None,
+    };
+    // Event logs reach single-digit MB, so the timestamp — needed from every
+    // line — is pulled out by substring scan and only the handful of
+    // `session.*` lines are handed to the JSON parser.
+    let session_event = memchr::memmem::Finder::new(b"\"type\":\"session.");
+    reader::for_each_line(path, |line| {
+        if let Some(ts) = extract_timestamp(line) {
+            log.last = Some(match log.last {
+                Some(prev) if prev > ts => prev,
+                _ => ts,
+            });
+        }
+        if session_event.find(line).is_none() {
+            return;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
+        let data = &v["data"];
+        match v["type"].as_str() {
+            Some("session.start") | Some("session.resume") => {
+                if let Some(c) = data["context"]["cwd"].as_str() {
+                    log.cwd = c.to_string();
+                }
+                if let Some(m) = data["selectedModel"].as_str() {
+                    log.model = m.to_string();
+                }
+            }
+            Some("session.shutdown") => {
+                if let Some(t) = copilot_shutdown_tokens(data) {
+                    log.tokens = Some(log.tokens.map_or(t, |prev: u64| prev.max(t)));
+                }
+                if let Some(p) = data["totalPremiumRequests"].as_f64() {
+                    log.premium = Some(log.premium.map_or(p, |prev: f64| prev.max(p)));
+                }
+            }
+            _ => {}
+        }
+    });
+    log
 }
 
 /// Total tokens from one `session.shutdown` payload.
@@ -1458,20 +1562,20 @@ fn read_grok_usage(
     let mut events: Vec<(DateTime<Utc>, u64, String)> = Vec::new();
 
     let updates = session_dir.join("updates.jsonl");
-    for line in read_lines(&updates) {
-        if !(line.contains("\"input_tokens\"") || line.contains("\"inputTokens\"")) {
-            continue;
+    reader::for_each_line(&updates, |line| {
+        if !(reader::contains(line, b"\"input_tokens\"") || reader::contains(line, b"\"inputTokens\"")) {
+            return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
         let parts = grok_line_events(&v, fallback_model);
         if parts.is_empty() {
-            continue;
+            return;
         }
         let at = grok_update_time(&v).unwrap_or(fallback_at);
         for (n, model) in parts {
             events.push((at, n, model));
         }
-    }
+    });
     // signals.json is a session-end roll-up. Prefer the per-turn updates so a
     // running session (no signals file yet) still counts, and so we don't
     // double-count a completed one.
@@ -1606,12 +1710,14 @@ fn grok_short_id(id: &str, dir: &Path) -> String {
 fn scan_codex(
     root: &Path,
     now: DateTime<Utc>,
+    cache: &mut CodexCache,
 ) -> (
     Vec<(DateTime<Utc>, SessionRow)>,
     Vec<(DateTime<Utc>, u64, String)>,
     Option<CodexRateSnap>,
     usize,
 ) {
+    cache.rollouts.begin_pass();
     let mut files: Vec<PathBuf> = Vec::new();
     // glob treats `/` as the separator on every OS — normalize so a Windows
     // `C:\Users\…\.codex` root still matches `sessions\YYYY\MM\DD\*.jsonl`.
@@ -1624,15 +1730,17 @@ fn scan_codex(
         }
     }
 
-    let mut candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+    // (mtime, path, and the file's stamp when it could be read).
+    let mut candidates: Vec<(DateTime<Utc>, PathBuf, Option<files::Stamp>)> = Vec::new();
     for fp in files {
-        let at = std::fs::metadata(&fp)
-            .and_then(|m| m.modified())
-            .ok()
+        let stamp = files::stamp_of(&fp);
+        let at = stamp
+            .as_ref()
+            .and_then(|s| s.modified())
             .map(DateTime::<Utc>::from)
             .or_else(|| date_from_codex_path(&fp))
             .unwrap_or(now);
-        candidates.push((at, fp));
+        candidates.push((at, fp, stamp));
     }
     candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
@@ -1641,13 +1749,15 @@ fn scan_codex(
     let mut turns: Vec<(DateTime<Utc>, u64, String)> = Vec::new();
     let mut latest_rate: Option<CodexRateSnap> = None;
     let mut week_sessions = 0usize;
-    for (i, (mtime, path)) in candidates.iter().enumerate() {
+    for (i, (mtime, path, stamp)) in candidates.iter().enumerate() {
         let for_row = i < MAX_PROVIDER_ROWS;
         let for_week = *mtime >= cut_7d;
         if !for_row && !for_week {
             continue;
         }
-        let Some(parsed) = read_codex_session(path) else { continue };
+        let Some(parsed) = read_codex_rollout(path, *stamp, &mut cache.rollouts) else {
+            continue;
+        };
         if for_week {
             week_sessions += 1;
         }
@@ -1691,20 +1801,24 @@ fn scan_codex(
             },
         ));
     }
+    cache.rollouts.end_pass();
     (rows, turns, latest_rate, week_sessions)
 }
 
+#[derive(Clone)]
 struct CodexRateWin {
     used_percent: f64,
     reset_at: Option<i64>,
 }
 
+#[derive(Clone)]
 struct CodexRateSnap {
     at: DateTime<Utc>,
     primary: Option<CodexRateWin>,
     secondary: Option<CodexRateWin>,
 }
 
+#[derive(Clone)]
 struct CodexSession {
     id: String,
     cwd: String,
@@ -1712,6 +1826,37 @@ struct CodexSession {
     last: Option<DateTime<Utc>>,
     turns: Vec<(DateTime<Utc>, u64, String)>,
     rate: Option<CodexRateSnap>,
+    /// Whether any turn had to be stamped with the clock, because nothing in
+    /// the rollout said when it happened. Such a read answers differently
+    /// every minute, so it isn't one to keep.
+    clocked: bool,
+}
+
+/// What the Codex reader remembers between scans.
+#[derive(Default)]
+struct CodexCache {
+    /// Rollouts by file. A finished rollout is never written to again.
+    rollouts: Memos<Option<CodexSession>>,
+}
+
+/// One rollout, remembered under its stamp — unless the read had to fall
+/// back on the clock, in which case it is read again every time, as before.
+fn read_codex_rollout(
+    path: &Path,
+    stamp: Option<files::Stamp>,
+    cache: &mut Memos<Option<CodexSession>>,
+) -> Option<CodexSession> {
+    let Some(stamp) = stamp else {
+        return read_codex_session(path);
+    };
+    if let Some(parsed) = cache.get(path, stamp) {
+        return parsed.clone();
+    }
+    let parsed = read_codex_session(path);
+    if !parsed.as_ref().is_some_and(|session| session.clocked) {
+        cache.insert(path, stamp, parsed.clone());
+    }
+    parsed
 }
 
 fn read_codex_session(path: &Path) -> Option<CodexSession> {
@@ -1724,18 +1869,22 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
     let mut saw_last_turn = false;
     let mut is_subagent = false;
     let mut rate: Option<CodexRateSnap> = None;
+    let mut clocked = false;
 
-    for line in read_lines(path) {
-        if !(line.contains("token_count")
-            || line.contains("turn_context")
-            || line.contains("session_meta"))
+    let token_count = memchr::memmem::Finder::new(b"token_count");
+    let turn_context = memchr::memmem::Finder::new(b"turn_context");
+    let session_meta = memchr::memmem::Finder::new(b"session_meta");
+    reader::for_each_line(path, |line| {
+        if token_count.find(line).is_none()
+            && turn_context.find(line).is_none()
+            && session_meta.find(line).is_none()
         {
-            continue;
+            return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let payload = v.get("payload").unwrap_or(&v);
-        let at = extract_timestamp(&line)
+        let at = extract_timestamp(line)
             .or_else(|| {
                 payload
                     .get("timestamp")
@@ -1783,9 +1932,17 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
             || kind == "event_msg"
                 && payload.get("type").and_then(|t| t.as_str()) == Some("token_count");
         if !is_token_count {
-            continue;
+            return;
         }
-        if let Some(snap) = parse_codex_rate_limits(payload, at.unwrap_or(last.unwrap_or_else(Utc::now))) {
+        // Only reached when nothing in the rollout so far says when this
+        // happened, which no real one leaves open.
+        let mut clock = || {
+            clocked = true;
+            Utc::now()
+        };
+        if let Some(snap) =
+            parse_codex_rate_limits(payload, at.unwrap_or(last.unwrap_or_else(&mut clock)))
+        {
             if rate.as_ref().map(|prev| snap.at >= prev.at).unwrap_or(true) {
                 rate = Some(snap);
             }
@@ -1797,7 +1954,7 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
             .map(short_model)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| model.clone());
-        let stamp = at.unwrap_or(last.unwrap_or_else(Utc::now));
+        let stamp = at.unwrap_or(last.unwrap_or_else(&mut clock));
         if let Some(n) = usage_tokens(info.get("last_token_usage").or_else(|| info.get("lastTokenUsage")))
         {
             saw_last_turn = true;
@@ -1807,7 +1964,7 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
         {
             last_total = Some((stamp, n, model_now));
         }
-    }
+    });
 
     if is_subagent {
         return None;
@@ -1840,6 +1997,7 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
         last,
         turns,
         rate,
+        clocked,
     })
 }
 
@@ -2018,17 +2176,6 @@ fn build_codex_week(
 
 // ---------- Shared helpers ----------
 
-/// Read a file as lines, yielding nothing when it can't be opened. Streaming
-/// keeps multi-hundred-KB wire/event logs off the heap all at once.
-fn read_lines(path: &Path) -> impl Iterator<Item = String> {
-    use std::io::BufRead;
-    std::fs::File::open(path)
-        .ok()
-        .map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok))
-        .into_iter()
-        .flatten()
-}
-
 /// Pull an event's own RFC3339 `"timestamp"` out of a JSONL line without
 /// parsing it.
 ///
@@ -2036,12 +2183,12 @@ fn read_lines(path: &Path) -> impl Iterator<Item = String> {
 /// near the end of each object, after the `data` payload — which may carry
 /// timestamps of its own (tool inputs record epoch millis, unquoted, so they
 /// can't match this pattern anyway).
-fn extract_timestamp(line: &str) -> Option<DateTime<Utc>> {
-    const KEY: &str = "\"timestamp\":\"";
-    let start = line.rfind(KEY)? + KEY.len();
+fn extract_timestamp(line: &[u8]) -> Option<DateTime<Utc>> {
+    const KEY: &[u8] = b"\"timestamp\":\"";
+    let start = memchr::memmem::FinderRev::new(KEY).rfind(line)? + KEY.len();
     let rest = &line[start..];
-    let end = rest.find('"')?;
-    DateTime::parse_from_rfc3339(&rest[..end])
+    let end = memchr::memchr(b'"', rest)?;
+    DateTime::parse_from_rfc3339(std::str::from_utf8(&rest[..end]).ok()?)
         .ok()
         .map(|d| d.with_timezone(&Utc))
 }
@@ -3088,15 +3235,15 @@ mod tests {
         // `data` carries an unquoted epoch-millis timestamp; the event's own
         // RFC3339 one trails it.
         let line = r#"{"type":"hook.start","data":{"timestamp":1781974216372},"id":"x","timestamp":"2026-06-17T19:30:00.000Z","parentId":"y"}"#;
-        let got = extract_timestamp(line).unwrap();
+        let got = extract_timestamp(line.as_bytes()).unwrap();
         assert_eq!(got.to_rfc3339(), "2026-06-17T19:30:00+00:00");
     }
 
     #[test]
     fn extract_timestamp_returns_none_without_one() {
-        assert!(extract_timestamp(r#"{"type":"x","data":{}}"#).is_none());
+        assert!(extract_timestamp(br#"{"type":"x","data":{}}"#).is_none());
         // Present but unparseable — not a panic, just no timestamp.
-        assert!(extract_timestamp(r#"{"timestamp":"not-a-date"}"#).is_none());
+        assert!(extract_timestamp(br#"{"timestamp":"not-a-date"}"#).is_none());
     }
 
     #[test]
@@ -3502,6 +3649,642 @@ mod tests {
         assert_eq!(
             glob_under(&p, r"sessions\**\*.jsonl"),
             "C:/Users/test/.codex/sessions/**/*.jsonl"
+        );
+    }
+
+    // ── Incremental Claude scan ──
+
+    /// One assistant line with usage. `msg` keys both ids the dedupe uses, so
+    /// two lines with the same `msg` are the same message.
+    fn usage_line(ts: &str, session: &str, msg: &str, tokens: u64) -> String {
+        format!(
+            r#"{{"timestamp":"{ts}","sessionId":"{session}","requestId":"req-{msg}","message":{{"id":"msg-{msg}","model":"claude-sonnet-4-5","usage":{{"input_tokens":{tokens},"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_cached_rescan_matches_a_full_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = tmp.path().join("claude");
+        let zai = tmp.path().join("zai");
+        std::fs::create_dir_all(&zai).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-06-17T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let roots = ScanRoots {
+            claude: claude.clone(),
+            zai,
+            ..Default::default()
+        };
+        write_jsonl(&claude, "proj-a", &[
+            &usage_line("2026-06-17T19:00:00.000Z", "s1", "1", 100),
+            &usage_line("2026-06-17T18:00:00.000Z", "s1", "2", 200),
+        ]);
+        write_jsonl(&claude, "proj-b", &[
+            &usage_line("2026-06-17T17:00:00.000Z", "s2", "3", 300),
+        ]);
+
+        // The whole snapshot, as the frontend receives it.
+        let json = |snap: &UsageSnapshot| serde_json::to_value(snap).unwrap();
+
+        // A cached first read is a full one.
+        let mut cache = ScanCache::default();
+        let first = json(&scan_roots_cached(&mut cache, &roots, "max5x", now));
+        assert_eq!(first, json(&scan_roots(&roots, "max5x", now)));
+        assert_eq!(first["kpi"]["totalTokens"], "600");
+
+        // Both files grow. proj-a's new lines include a repeat of a message
+        // proj-b already holds — and because proj-a is read first, it is now
+        // proj-b's copy that has to be dropped, not proj-a's.
+        let log = claude.join("proj-a").join("session.jsonl");
+        let mut text = std::fs::read_to_string(&log).unwrap();
+        text.push_str(&usage_line("2026-06-17T19:30:00.000Z", "s1", "4", 400));
+        text.push('\n');
+        text.push_str(&usage_line("2026-06-17T19:40:00.000Z", "s1", "3", 50));
+        text.push('\n');
+        std::fs::write(&log, &text).unwrap();
+
+        let warm = json(&scan_roots_cached(&mut cache, &roots, "max5x", now));
+        assert_eq!(warm, json(&scan_roots(&roots, "max5x", now)));
+        assert_eq!(warm["kpi"]["totalTokens"], "750");
+
+        // And again, with nothing changed in between.
+        assert_eq!(json(&scan_roots_cached(&mut cache, &roots, "max5x", now)), warm);
+    }
+
+    // ── The Kimi, Copilot and Codex readers remember what they read ──
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// That scanning through `cache` gives exactly what a scan with no
+    /// memory at all gives — the whole snapshot, as the frontend gets it.
+    fn cached_matches_full(
+        roots: &ScanRoots,
+        cache: &mut ScanCache,
+        now: DateTime<Utc>,
+        step: &str,
+    ) {
+        let cached = serde_json::to_value(scan_roots_cached(cache, roots, "max5x", now)).unwrap();
+        let full = serde_json::to_value(scan_roots(roots, "max5x", now)).unwrap();
+        assert_eq!(cached, full, "{step}");
+    }
+
+    /// How many rows of one provider a scan through `cache` has.
+    fn rows_through(
+        roots: &ScanRoots,
+        cache: &mut ScanCache,
+        now: DateTime<Utc>,
+        provider: &str,
+    ) -> usize {
+        scan_roots_cached(cache, roots, "max5x", now)
+            .sessions
+            .iter()
+            .filter(|row| row.provider == provider)
+            .count()
+    }
+
+    /// The token figure on a provider's row in a scan through `cache`, or
+    /// `""` when it has no row.
+    fn tokens_through(roots: &ScanRoots, cache: &mut ScanCache, now: DateTime<Utc>, provider: &str) -> String {
+        scan_roots_cached(cache, roots, "max5x", now)
+            .sessions
+            .iter()
+            .find(|row| row.provider == provider)
+            .map(|row| row.tokens_text.clone())
+            .unwrap_or_default()
+    }
+
+    fn append(path: &Path, text: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Hold `path` shut — unreadable to anyone else — for as long as the
+    /// returned file lives. Its length and mtime stay readable.
+    fn hold_shut(path: &Path) -> std::fs::File {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap()
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let held = std::fs::File::open(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            held
+        }
+    }
+
+    /// Whether holding a file shut works for this user — root reads what it
+    /// likes, and the tests that lean on it can't where that's the case.
+    fn can_hold_shut() -> bool {
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("probe");
+            std::fs::write(&path, "x").unwrap();
+            let _held = hold_shut(&path);
+            std::fs::read_to_string(&path).is_err()
+        }
+    }
+
+    #[test]
+    fn kimi_rescans_through_the_cache_match_full_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kimi = tmp.path().join("kimi");
+        let nowhere = || tmp.path().join("nowhere");
+        let roots = ScanRoots {
+            claude: nowhere(),
+            zai: nowhere(),
+            kimi: kimi.clone(),
+            copilot: nowhere(),
+            grok: nowhere(),
+            codex: nowhere(),
+        };
+        let now = at("2026-06-17T20:00:00Z");
+        let t1 = 1_781_722_800_000i64;
+        let first = "session_11111111-0000-0000-0000-000000000000";
+        // The CLI leaves folders without sessions and sessions without logs.
+        write_kimi_session(
+            &kimi,
+            "wd_gone_1",
+            "session_aaaaaaaa-0000-0000-0000-000000000000",
+            r#"{"id":"session_aaaaaaaa-0000-0000-0000-000000000000","updatedAt":1781720000000}"#,
+            &[],
+        );
+        write_kimi_session(
+            &kimi,
+            "wd_live_2",
+            first,
+            r#"{"id":"session_11111111-0000-0000-0000-000000000000","cwd":"/tmp/live","updatedAt":1781724600000}"#,
+            &[("main", &[&kimi_usage_line("kimi-code/k3", 1000, 200, 800, t1)])],
+        );
+        std::fs::create_dir_all(kimi.join("sessions").join("wd_no_sessions_3")).unwrap();
+        // A folder that is no session at all.
+        std::fs::create_dir_all(kimi.join("sessions").join("wd_live_2").join("notes")).unwrap();
+        let live = kimi.join("sessions").join("wd_live_2").join(first);
+        let main_wire = live.join("agents").join("main").join("wire.jsonl");
+
+        let mut cache = ScanCache::default();
+        cached_matches_full(&roots, &mut cache, now, "first");
+        assert_eq!(rows_through(&roots, &mut cache, now, "kimi"), 2);
+
+        // The main agent logs another turn…
+        append(
+            &main_wire,
+            &format!("{}\n", kimi_usage_line("kimi-code/k3", 500, 100, 400, t1 + 60_000)),
+        );
+        cached_matches_full(&roots, &mut cache, now, "appended");
+        // …a subagent joins it…
+        std::fs::create_dir_all(live.join("agents").join("agent-0")).unwrap();
+        std::fs::write(
+            live.join("agents").join("agent-0").join("wire.jsonl"),
+            format!("{}\n", kimi_usage_line("kimi-code/k3", 7, 7, 7, t1 + 120_000)),
+        )
+        .unwrap();
+        cached_matches_full(&roots, &mut cache, now, "subagent");
+        // …and a new session starts, in a folder that didn't exist.
+        write_kimi_session(
+            &kimi,
+            "wd_new_4",
+            "session_22222222-0000-0000-0000-000000000000",
+            r#"{"id":"session_22222222-0000-0000-0000-000000000000","cwd":"/tmp/new","updatedAt":1781725000000}"#,
+            &[("main", &[&kimi_usage_line("kimi-code/k3", 1, 1, 1, t1 + 300_000)])],
+        );
+        cached_matches_full(&roots, &mut cache, now, "new session");
+        assert_eq!(rows_through(&roots, &mut cache, now, "kimi"), 3);
+
+        // Archiving the first session rewrites its state file in place.
+        std::fs::write(
+            live.join("state.json"),
+            r#"{"id":"session_11111111-0000-0000-0000-000000000000","cwd":"/tmp/live","updatedAt":1781725500000,"archived":true}"#,
+        )
+        .unwrap();
+        cached_matches_full(&roots, &mut cache, now, "archived");
+        assert_eq!(rows_through(&roots, &mut cache, now, "kimi"), 2);
+
+        // A wire log goes, then a whole session folder.
+        std::fs::remove_file(&main_wire).unwrap();
+        cached_matches_full(&roots, &mut cache, now, "wire removed");
+        std::fs::remove_dir_all(kimi.join("sessions").join("wd_new_4")).unwrap();
+        cached_matches_full(&roots, &mut cache, now, "folder removed");
+        cached_matches_full(&roots, &mut cache, now, "unchanged");
+    }
+
+    #[test]
+    fn copilot_rescans_through_the_cache_match_full_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let copilot = tmp.path().join("copilot");
+        let state = copilot.join("session-state");
+        let nowhere = || tmp.path().join("nowhere");
+        let roots = ScanRoots {
+            claude: nowhere(),
+            zai: nowhere(),
+            kimi: nowhere(),
+            copilot: copilot.clone(),
+            grok: nowhere(),
+            codex: nowhere(),
+        };
+        let now = at("2026-06-17T20:00:00Z");
+        // Built rather than spelled out. A hand-written line with a brace out
+        // of place is skipped by every scan alike, and a test comparing scans
+        // would then pass while exercising nothing.
+        let start = |hour: usize, cwd: &str| {
+            serde_json::json!({
+                "type": "session.start",
+                "data": {"selectedModel": "claude-opus-4.7", "context": {"cwd": cwd}},
+                "timestamp": format!("2026-06-17T{hour:02}:00:00.000Z"),
+            })
+            .to_string()
+        };
+        let shutdown = |hour: usize, input: u64| {
+            serde_json::json!({
+                "type": "session.shutdown",
+                "data": {
+                    "modelMetrics": {
+                        "claude-opus-4.7": {"usage": {"inputTokens": input, "outputTokens": 100}},
+                    },
+                },
+                "timestamp": format!("2026-06-17T{hour:02}:30:00.000Z"),
+            })
+            .to_string()
+        };
+        // The CLI leaves a folder behind for every session, log or no log.
+        for i in 0..40 {
+            std::fs::create_dir_all(state.join(format!("empty-{i:02}"))).unwrap();
+        }
+        let first = "64a3ccbe-57bf-481b-b3d1-d40a010bc927";
+        write_copilot_session(&copilot, first, &[&start(18, "/tmp/a"), &shutdown(18, 1000)]);
+        let log = state.join(first).join("events.jsonl");
+
+        let mut cache = ScanCache::default();
+        cached_matches_full(&roots, &mut cache, now, "first");
+        assert_eq!(rows_through(&roots, &mut cache, now, "copilot"), 1);
+        // 1000 input + 100 output.
+        assert_eq!(tokens_through(&roots, &mut cache, now, "copilot"), "1K");
+
+        // The session is resumed and shut down again…
+        append(&log, &format!("{}\n", shutdown(19, 1500)));
+        cached_matches_full(&roots, &mut cache, now, "appended");
+        // The later, larger shutdown snapshot is the one that counts.
+        assert_eq!(tokens_through(&roots, &mut cache, now, "copilot"), "2K");
+
+        // …and a log turns up in a folder that had none, written right after
+        // the folder was made — the way the CLI does it.
+        let second = "dddddddd-bbbb-cccc-dddd-eeeeeeeeeeee";
+        std::fs::create_dir_all(state.join(second)).unwrap();
+        cached_matches_full(&roots, &mut cache, now, "empty folder");
+        write_copilot_session(&copilot, second, &[&start(20, "/tmp/b")]);
+        cached_matches_full(&roots, &mut cache, now, "log appears in a new folder");
+        assert_eq!(rows_through(&roots, &mut cache, now, "copilot"), 2);
+
+        // A log is deleted…
+        std::fs::remove_file(state.join(second).join("events.jsonl")).unwrap();
+        cached_matches_full(&roots, &mut cache, now, "log removed");
+        assert_eq!(rows_through(&roots, &mut cache, now, "copilot"), 1);
+
+        // …and sessions pile up past what the list keeps.
+        for i in 0..30 {
+            write_copilot_session(
+                &copilot,
+                &format!("cccccccc-0000-0000-0000-{i:012}"),
+                &[&start(10 + i % 10, "/tmp/p")],
+            );
+        }
+        cached_matches_full(&roots, &mut cache, now, "thirty more");
+        assert_eq!(rows_through(&roots, &mut cache, now, "copilot"), MAX_PROVIDER_ROWS);
+
+        // A folder disappears altogether.
+        std::fs::remove_dir_all(state.join(first)).unwrap();
+        cached_matches_full(&roots, &mut cache, now, "folder removed");
+        cached_matches_full(&roots, &mut cache, now, "unchanged");
+    }
+
+    #[test]
+    fn codex_rescans_through_the_cache_match_full_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex = tmp.path().join("codex");
+        let nowhere = || tmp.path().join("nowhere");
+        let roots = ScanRoots {
+            claude: nowhere(),
+            zai: nowhere(),
+            kimi: nowhere(),
+            copilot: nowhere(),
+            grok: nowhere(),
+            codex: codex.clone(),
+        };
+        let now = at("2026-08-16T20:00:00Z");
+        // Built rather than spelled out, as in the Copilot test above.
+        let meta = |id: &str, source: &str| {
+            serde_json::json!({
+                "timestamp": "2026-08-16T19:00:00.000Z",
+                "type": "session_meta",
+                "payload": {"id": id, "cwd": "/tmp/agent-status", "source": source},
+            })
+            .to_string()
+        };
+        let turn = |stamp: &str, input: u64| {
+            serde_json::json!({
+                "timestamp": stamp,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {"last_token_usage": {"input_tokens": input, "output_tokens": 200}},
+                },
+            })
+            .to_string()
+        };
+        let id = "aabbccdd-1111-2222-3333-444455556666";
+        write_codex_session(
+            &codex,
+            "2026/08/16",
+            "rollout-a.jsonl",
+            &[&meta(id, "cli"), &turn("2026-08-16T19:10:00.000Z", 1000)],
+        );
+        // A subagent's rollout is never a row of its own.
+        write_codex_session(
+            &codex,
+            "2026/08/16",
+            "rollout-subagent.jsonl",
+            &[
+                &meta("subagent-0000-0000-0000-000000000001", "subagent"),
+                &turn("2026-08-16T19:10:00.000Z", 999),
+            ],
+        );
+        let a = codex
+            .join("sessions")
+            .join("2026")
+            .join("08")
+            .join("16")
+            .join("rollout-a.jsonl");
+
+        let mut cache = ScanCache::default();
+        cached_matches_full(&roots, &mut cache, now, "first");
+        assert_eq!(rows_through(&roots, &mut cache, now, "codex"), 1);
+        // 1000 input + 200 output.
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "1K");
+
+        // Another turn is appended…
+        append(&a, &format!("{}\n", turn("2026-08-16T19:40:00.000Z", 500)));
+        cached_matches_full(&roots, &mut cache, now, "appended");
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "2K");
+
+        // …a new day's rollout appears…
+        let other = "bbbbbbbb-0000-0000-0000-000000000002";
+        write_codex_session(
+            &codex,
+            "2026/08/17",
+            "rollout-b.jsonl",
+            &[
+                &meta(other, "cli").replace("2026-08-16T19:00", "2026-08-17T19:00"),
+                &turn("2026-08-17T19:10:00.000Z", 700),
+            ],
+        );
+        cached_matches_full(&roots, &mut cache, now, "new rollout");
+        assert_eq!(rows_through(&roots, &mut cache, now, "codex"), 2);
+
+        // …and one is deleted, which leaves a single row again.
+        std::fs::remove_file(
+            codex
+                .join("sessions")
+                .join("2026")
+                .join("08")
+                .join("17")
+                .join("rollout-b.jsonl"),
+        )
+        .unwrap();
+        cached_matches_full(&roots, &mut cache, now, "deleted");
+        assert_eq!(rows_through(&roots, &mut cache, now, "codex"), 1);
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "2K");
+
+        // The one that is left is cut back to its first line, which leaves
+        // no turn to count.
+        std::fs::write(&a, format!("{}\n", meta(id, "cli"))).unwrap();
+        cached_matches_full(&roots, &mut cache, now, "truncated");
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "—");
+        cached_matches_full(&roots, &mut cache, now, "unchanged");
+    }
+
+    #[test]
+    fn an_unchanged_log_is_not_read_again() {
+        if !can_hold_shut() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let kimi = tmp.path().join("kimi");
+        let copilot = tmp.path().join("copilot");
+        let codex = tmp.path().join("codex");
+        let nowhere = || tmp.path().join("nowhere");
+        let roots = ScanRoots {
+            claude: nowhere(),
+            zai: nowhere(),
+            kimi: kimi.clone(),
+            copilot: copilot.clone(),
+            grok: nowhere(),
+            codex: codex.clone(),
+        };
+        let now = at("2026-08-16T20:00:00Z");
+        let kimi_wire = kimi
+            .join("sessions")
+            .join("wd_live_2")
+            .join("session_11111111-0000-0000-0000-000000000000")
+            .join("agents")
+            .join("main")
+            .join("wire.jsonl");
+        write_kimi_session(
+            &kimi,
+            "wd_live_2",
+            "session_11111111-0000-0000-0000-000000000000",
+            r#"{"id":"session_11111111-0000-0000-0000-000000000000","cwd":"/tmp/live","updatedAt":1781724600000}"#,
+            &[("main", &[&kimi_usage_line("kimi-code/k3", 1000, 200, 800, 1_786_903_800_000)])],
+        );
+        let copilot_log = copilot
+            .join("session-state")
+            .join("cccccccc-0000-0000-0000-000000000000")
+            .join("events.jsonl");
+        write_copilot_session(
+            &copilot,
+            "cccccccc-0000-0000-0000-000000000000",
+            &[
+                &serde_json::json!({
+                    "type": "session.start",
+                    "data": {"selectedModel": "claude-opus-4.7", "context": {"cwd": "/tmp/a"}},
+                    "timestamp": "2026-08-16T19:00:00.000Z",
+                })
+                .to_string(),
+                &serde_json::json!({
+                    "type": "session.shutdown",
+                    "data": {
+                        "modelMetrics": {
+                            "claude-opus-4.7": {"usage": {"inputTokens": 1000, "outputTokens": 100}},
+                        },
+                    },
+                    "timestamp": "2026-08-16T19:30:00.000Z",
+                })
+                .to_string(),
+            ],
+        );
+        let codex_rollout = codex
+            .join("sessions")
+            .join("2026")
+            .join("08")
+            .join("16")
+            .join("rollout.jsonl");
+        write_codex_session(
+            &codex,
+            "2026/08/16",
+            "rollout.jsonl",
+            &[
+                &serde_json::json!({
+                    "timestamp": "2026-08-16T19:00:00.000Z",
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "aabbccdd-1111-2222-3333-444455556666",
+                        "cwd": "/tmp/agent-status",
+                        "source": "cli",
+                    },
+                })
+                .to_string(),
+                &serde_json::json!({
+                    "timestamp": "2026-08-16T19:10:00.000Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"last_token_usage": {"input_tokens": 1000, "output_tokens": 200}},
+                    },
+                })
+                .to_string(),
+            ],
+        );
+
+        let mut cache = ScanCache::default();
+        assert_eq!(tokens_through(&roots, &mut cache, now, "kimi"), "2K");
+        assert_eq!(tokens_through(&roots, &mut cache, now, "copilot"), "1K");
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "1K");
+        let before =
+            serde_json::to_value(scan_roots_cached(&mut cache, &roots, "max5x", now)).unwrap();
+
+        // Now nothing can open the three logs. A scan with no memory has to
+        // read them, and comes back without a figure…
+        let _held = [
+            hold_shut(&kimi_wire),
+            hold_shut(&copilot_log),
+            hold_shut(&codex_rollout),
+        ];
+        let mut fresh = ScanCache::default();
+        assert_eq!(tokens_through(&roots, &mut fresh, now, "kimi"), "—");
+        // Copilot has no row at all to carry one. Codex still has a row — it
+        // names a rollout after its file when there is nothing else to read.
+        assert_eq!(tokens_through(&roots, &mut fresh, now, "copilot"), "");
+        assert_eq!(tokens_through(&roots, &mut fresh, now, "codex"), "—");
+
+        // …while the cache still has all three, exactly as before.
+        assert_eq!(tokens_through(&roots, &mut cache, now, "kimi"), "2K");
+        assert_eq!(tokens_through(&roots, &mut cache, now, "copilot"), "1K");
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "1K");
+        let after = serde_json::to_value(scan_roots_cached(&mut cache, &roots, "max5x", now)).unwrap();
+        assert_eq!(after["sessions"], before["sessions"]);
+    }
+
+    #[test]
+    fn a_codex_rollout_stamped_with_the_clock_is_not_kept() {
+        if !can_hold_shut() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let codex = tmp.path().join("codex");
+        let nowhere = || tmp.path().join("nowhere");
+        let roots = ScanRoots {
+            claude: nowhere(),
+            zai: nowhere(),
+            kimi: nowhere(),
+            copilot: nowhere(),
+            grok: nowhere(),
+            codex: codex.clone(),
+        };
+        let now = at("2026-08-16T20:00:00Z");
+        // Nothing in this rollout says when anything happened, so the read
+        // stamps its one turn with the clock. That answer moves with the
+        // clock, so it is not one to keep.
+        let rollout = codex
+            .join("sessions")
+            .join("2026")
+            .join("08")
+            .join("16")
+            .join("rollout.jsonl");
+        write_codex_session(
+            &codex,
+            "2026/08/16",
+            "rollout.jsonl",
+            &[
+                &serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "aabbccdd-1111-2222-3333-444455556666",
+                        "cwd": "/tmp/agent-status",
+                        "source": "cli",
+                    },
+                })
+                .to_string(),
+                &serde_json::json!({
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"last_token_usage": {"input_tokens": 100, "output_tokens": 20}},
+                    },
+                })
+                .to_string(),
+            ],
+        );
+
+        let mut cache = ScanCache::default();
+        // The one turn is stamped with the clock, and counted.
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "120");
+
+        let _held = hold_shut(&rollout);
+        // Had the read been kept, the figure would still be "120". It isn't:
+        // the rollout is read again, and this time nothing can be read in it.
+        assert_eq!(tokens_through(&roots, &mut cache, now, "codex"), "—");
+    }
+
+    /// Opt-in, developer-machine benchmark: times a first scan of the real
+    /// logs under this user's home and a second one straight after, which
+    /// only has to read what changed. Prints durations and counts only —
+    /// never log contents.
+    ///
+    ///     cargo test --release --lib real_logs_cold_then_warm -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_logs_cold_then_warm() {
+        use std::time::Instant;
+        let Some(home) = dirs::home_dir() else { return };
+        let roots = ScanRoots::for_home(&home);
+        let now = Utc::now();
+
+        let mut cache = ScanCache::default();
+        // A first scan: every log is read in full.
+        let t = Instant::now();
+        let _ = scan_roots_cached(&mut cache, &roots, "max5x", now);
+        let cold = t.elapsed();
+        // Straight after: the same work, with nothing changed on disk.
+        let t = Instant::now();
+        let snap = scan_roots_cached(&mut cache, &roots, "max5x", now);
+        let warm = t.elapsed();
+        eprintln!(
+            "scan of {} Claude logs: first {cold:?}, then {warm:?} ({} sessions)",
+            snap.meta.files_scanned,
+            snap.providers[0].sessions,
         );
     }
 }
