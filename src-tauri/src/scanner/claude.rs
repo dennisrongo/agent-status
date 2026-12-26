@@ -11,7 +11,7 @@
 //!   the plain shape fails it and is re-read through the original
 //!   `serde_json::Value` path instead, so a fast read can never disagree with
 //!   a full one.
-//! * [`ScanCache`] remembers, per file, how far it has read. Claude Code only
+//! * [`ClaudeCache`] remembers, per file, how far it has read. Claude Code only
 //!   appends, so an unchanged file costs a `stat` and a grown one is read
 //!   from where the last refresh stopped.
 //!
@@ -48,11 +48,10 @@ const MIN_BYTES_PER_WORKER: u64 = 8 << 20;
 /// runs behind a menubar icon, and a first read shouldn't take the whole CPU.
 const MAX_WORKERS: usize = 8;
 
-/// What the last scan already read, so the next one only reads what the CLIs
-/// have written since. Opaque outside the scanner; create one with
-/// `Default`, and don't share one between concurrent scans.
+/// How far the last scan read into each Claude log, and what it found there.
+/// The scanner's `ScanCache` owns one; see [`read_records`].
 #[derive(Default)]
-pub struct ScanCache {
+pub(super) struct ClaudeCache {
     files: HashMap<PathBuf, CachedFile>,
 }
 
@@ -141,7 +140,7 @@ struct Plan {
 /// Read every Claude session log under `root`, reusing `cache` for the files
 /// that haven't changed since it was last filled. The records come back in
 /// file order, borrowed from the cache that now holds them.
-pub(super) fn read_records<'a>(root: &Path, cache: &'a mut ScanCache) -> Records<'a> {
+pub(super) fn read_records<'a>(root: &Path, cache: &'a mut ClaudeCache) -> Records<'a> {
     let mut plan = plan(root, cache);
     for (index, file) in read_files(std::mem::take(&mut plan.jobs), plan.unread) {
         plan.slots[index] = file;
@@ -154,7 +153,7 @@ pub(super) fn read_records<'a>(root: &Path, cache: &'a mut ScanCache) -> Records
             cache.files.insert(plan.files[index].clone(), file);
         }
     }
-    let cache: &ScanCache = cache;
+    let cache: &ClaudeCache = cache;
     Records {
         logs: plan
             .files
@@ -171,7 +170,7 @@ pub(super) fn read_records<'a>(root: &Path, cache: &'a mut ScanCache) -> Records
 /// Match every log under `root` against the cache and decide, per file,
 /// whether its records can stand, reading should continue from where it
 /// stopped, or it has to be read from the start.
-fn plan(root: &Path, cache: &mut ScanCache) -> Plan {
+fn plan(root: &Path, cache: &mut ClaudeCache) -> Plan {
     let files = find_jsonl(root);
     let mut slots: Vec<Option<CachedFile>> = Vec::with_capacity(files.len());
     let mut jobs = Vec::new();
@@ -715,7 +714,7 @@ mod tests {
 
     /// Read through `cache` and copy the records out, so a test can compare
     /// reads and then go on to look at the cache itself.
-    fn read_all(root: &Path, cache: &mut ScanCache) -> (Vec<CachedRecord>, usize) {
+    fn read_all(root: &Path, cache: &mut ClaudeCache) -> (Vec<CachedRecord>, usize) {
         let records = read_records(root, cache);
         (records.iter().cloned().collect(), records.found())
     }
@@ -935,13 +934,13 @@ mod tests {
         corpus(&root);
         let first = root.join("proj-0").join("sess-00.jsonl");
         let second = root.join("proj-1").join("sess-11.jsonl");
-        let mut cache = ScanCache::default();
+        let mut cache = ClaudeCache::default();
 
         // After every change: the cached read, a cold read and the original
         // algorithm must all say the same thing.
-        fn check(root: &Path, cache: &mut ScanCache, step: &str) {
+        fn check(root: &Path, cache: &mut ClaudeCache, step: &str) {
             let (cached, files) = read_all(root, cache);
-            let (cold, cold_files) = read_all(root, &mut ScanCache::default());
+            let (cold, cold_files) = read_all(root, &mut ClaudeCache::default());
             assert_eq!(files, cold_files, "{step}");
             assert_eq!(cached, cold, "cached vs cold: {step}");
             assert_eq!(cold, legacy_records(root), "cold vs original algorithm: {step}");
@@ -1052,7 +1051,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("claude");
         corpus(&root);
-        let mut cache = ScanCache::default();
+        let mut cache = ClaudeCache::default();
         read_records(&root, &mut cache);
 
         let rest = plan(&root, &mut cache);
@@ -1068,7 +1067,7 @@ mod tests {
         let root = tmp.path().join("claude");
         let log = root.join("proj").join("s.jsonl");
         write(&log, &[plain_line(), plain_line()]);
-        let mut cache = ScanCache::default();
+        let mut cache = ClaudeCache::default();
         read_records(&root, &mut cache);
         let stopped = cache.files[&log].consumed;
 
@@ -1086,7 +1085,7 @@ mod tests {
         let root = tmp.path().join("claude");
         let log = root.join("proj").join("s.jsonl");
         write(&log, &[plain_line(), plain_line(), plain_line()]);
-        let mut cache = ScanCache::default();
+        let mut cache = ClaudeCache::default();
         read_records(&root, &mut cache);
 
         std::fs::write(&log, plain_line()).unwrap();
@@ -1113,7 +1112,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let mut cache = ScanCache::default();
+        let mut cache = ClaudeCache::default();
         let (records, _) = read_all(&root, &mut cache);
         assert_eq!(records.len(), 2);
         assert_eq!(records, legacy_records(&root));
@@ -1146,10 +1145,10 @@ mod tests {
             write(&root.join("big").join(format!("{i}.jsonl")), &lines);
         }
 
-        let (serial, files) = read_all(&root, &mut ScanCache::default());
+        let (serial, files) = read_all(&root, &mut ClaudeCache::default());
         assert_eq!(files, 21);
 
-        let next = plan(&root, &mut ScanCache::default());
+        let next = plan(&root, &mut ClaudeCache::default());
         let mut slots = next.slots;
         for (index, file) in read_with(next.jobs, 5) {
             slots[index] = file;
@@ -1190,7 +1189,7 @@ mod tests {
         assert!(total > MIN_BYTES_PER_WORKER, "{total} bytes");
         assert!(worker_count_of(total, 5) >= 2);
 
-        let (records, files) = read_all(&root, &mut ScanCache::default());
+        let (records, files) = read_all(&root, &mut ClaudeCache::default());
         assert_eq!(files, 5);
         assert_eq!(records, legacy_records(&root));
     }
@@ -1211,7 +1210,7 @@ mod tests {
         let junk = root.join("p").join("b.jsonl");
         write(&root.join("p").join("a.jsonl"), &[plain_line()]);
         write(&junk, &["{not json".to_string()]);
-        let mut cache = ScanCache::default();
+        let mut cache = ClaudeCache::default();
         let (records, files) = read_all(&root, &mut cache);
         assert_eq!(files, 2);
         assert_eq!(records.len(), 1);
