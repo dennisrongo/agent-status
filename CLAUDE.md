@@ -125,6 +125,14 @@ Token/cost figures are rendered to strings **in Rust** (`tokensText` / `costText
 
 Both new scanners are on the refresh path, so they read only the newest `MAX_PROVIDER_ROWS` sessions per provider and prefilter lines by substring before parsing JSON. Copilot event logs run to megabytes; keep the cheap path cheap.
 
+**The Claude read is incremental.** Those logs dwarf every other local source — a busy week runs to 10 GB — and reading them in full on every tick made each refresh take ~9 s. `scan_default` keeps a process-wide `ScanCache` ([`scanner/claude.rs`](src-tauri/src/scanner/claude.rs)) of how far it got into each file: an unchanged file costs a `stat`, a grown one is read from where the last scan stopped, and a first read is split across up to 8 threads (measured on that 10 GB corpus: ~1 s for the first scan, ~0.2 s for each after). The result has to be *exactly* what a full read gives, and three rules keep it so — the tests diff the two paths, so a change that breaks one fails loudly:
+
+- Records come back in **file order, lines in order**. The cross-file dedupe and every floating-point sum depend on it; never sort, merge or filter them in the reader.
+- A line takes the typed fast path (`UsageLine`) only if it is the plain shape. Anything else — a float token count, an escaped id, a duplicate key, nesting past serde_json's recursion limit — falls through to the original `serde_json::Value` read, which stays the definition of what a line means.
+- Only *finished* lines are cached. A trailing line with no `\n` yet is re-read next time, never appended to, and a cached prefix is only continued when the bytes at the start of the file and just before the read position still match (a file rewritten under its name).
+
+`scan_roots` remains a full, stateless scan for tests. Lines are read as bytes everywhere through [`scanner/reader.rs`](src-tauri/src/scanner/reader.rs) — no `String` per line — so don't bring `read_to_string` back on this path. To time a first and a repeat refresh on a real machine: `cargo test --release --lib real_logs_cold_then_warm -- --ignored --nocapture` (with the sidecar and `dist/` staged first, as in CI).
+
 ### Estimated vs. live data
 
 Read [docs/RELEASE.md](docs/RELEASE.md) and [docs/DATA-SOURCES.md](docs/DATA-SOURCES.md), but the core distinction: Claude **token usage** is exact (parsed from `~/.claude/projects/**/*.jsonl`), but the **"% left" ceilings** are estimates derived from an editable plan tier (Pro / Max 5× / Max 20×) in `scanner` — there's no public subscription-quota API. Turning on "live Claude" reads the Claude Code OAuth token to show the same numbers `/usage` shows. Costs are derived from hardcoded per-model pricing in `scanner::price()`.

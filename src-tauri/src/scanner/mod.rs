@@ -13,15 +13,28 @@
 //! Alibaba has no local coding-session log at all (the `bl` CLI is a one-shot
 //! API client), so it contributes vendor-side quota but no rows.
 //!
+//! The Claude logs dwarf everything else a CLI writes — a busy week runs to
+//! 10 GB — so they are not re-read on every refresh. `scan_default` keeps a
+//! process-wide [`ScanCache`] of how far it got into each file and reads
+//! only what was appended since; the result is exactly what a full read
+//! gives (see `claude` for how that is guaranteed). `scan_roots` stays the
+//! full, stateless read.
+//!
 //! All file I/O here is synchronous; callers must run it via
 //! `tokio::task::spawn_blocking` from async commands.
 
+mod claude;
+mod reader;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use chrono::{DateTime, Datelike, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use serde::Serialize;
 use serde_json::Value;
+
+pub(crate) use claude::ScanCache;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
@@ -243,21 +256,23 @@ pub struct CodexWeek {
 
 // ---------- Internal record ----------
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Record {
     dt: DateTime<Utc>,
     tokens: u64,
     cost: f64,
     is_opus: bool,
     family: &'static str,
-    session_id: String,
-    project: String,
+    /// Shared rather than copied: every line of a session repeats it.
+    session_id: Arc<str>,
+    /// Shared per project directory.
+    project: Arc<str>,
 }
 
 struct SessionAgg {
     tokens: u64,
     cost: f64,
-    project: String,
+    project: Arc<str>,
     last: DateTime<Utc>,
     family: &'static str,
 }
@@ -465,10 +480,26 @@ impl ScanRoots {
     }
 }
 
-/// Scan using the real home directory and the current time.
+/// The process-wide cache behind [`scan_default`]. `collect()` runs every
+/// scan behind `CollectLock`, so scans never overlap; the mutex only makes
+/// that a guarantee rather than an assumption.
+static SCAN_CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
+
+fn process_cache() -> MutexGuard<'static, ScanCache> {
+    SCAN_CACHE
+        .get_or_init(|| Mutex::new(ScanCache::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Scan using the real home directory and the current time. Reads the Claude
+/// logs incrementally: the first call reads them all, and each later one only
+/// what the CLI has appended since.
 pub fn scan_default(plan: &str) -> Result<UsageSnapshot, ScanError> {
     let home = dirs::home_dir().ok_or(ScanError::NoHome)?;
-    Ok(scan_roots(&ScanRoots::for_home(&home), plan, Utc::now()))
+    let roots = ScanRoots::for_home(&home);
+    let mut cache = process_cache();
+    Ok(scan_roots_cached(&mut cache, &roots, plan, Utc::now()))
 }
 
 /// Claude + GLM only. Kept as the narrow entry point for tests that don't
@@ -490,91 +521,47 @@ pub fn scan(
     )
 }
 
-/// Pure-ish scan over explicit roots and clock — used by tests.
+/// Full scan over explicit roots and clock — used by tests, and the
+/// definition of what [`scan_roots_cached`] has to reproduce.
 pub fn scan_roots(roots: &ScanRoots, plan: &str, now: DateTime<Utc>) -> UsageSnapshot {
-    let claude_root = roots.claude.as_path();
-    let mut records: Vec<Record> = Vec::new();
-    let files = find_jsonl(claude_root);
-    let files_scanned = files.len();
+    scan_roots_cached(&mut ScanCache::default(), roots, plan, now)
+}
 
+/// Scan over explicit roots and clock, reading the Claude logs through
+/// `cache`: what it already holds for an unchanged file is reused, and a file
+/// that grew is read only from where the last scan stopped.
+pub(crate) fn scan_roots_cached(
+    cache: &mut ScanCache,
+    roots: &ScanRoots,
+    plan: &str,
+    now: DateTime<Utc>,
+) -> UsageSnapshot {
     // Claude Code writes the same assistant message into multiple JSONL files
     // when a session is resumed, compacted, or forked into a sidechain. Counting
     // every line double-counts those tokens (≈40% inflation in practice), so we
     // dedupe on the API's stable identity — `message.id` + `requestId` — the same
     // key ccusage uses. Records missing both ids are always kept.
-    let mut seen: HashSet<(String, String)> = HashSet::new();
-
-    for fp in &files {
-        let project = fp
-            .parent()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let Ok(content) = std::fs::read_to_string(fp) else { continue };
-        for line in content.lines() {
-            if !line.contains("\"usage\"") {
+    let parsed = claude::read_records(roots.claude.as_path(), cache);
+    let mut seen: HashSet<(Arc<str>, Arc<str>)> = HashSet::with_capacity(parsed.len());
+    let mut records: Vec<&Record> = Vec::with_capacity(parsed.len());
+    for cached in parsed.iter() {
+        // Skip a record we've already counted under a different file. Only
+        // dedupe when both ids are present, mirroring ccusage.
+        if let Some(key) = &cached.key {
+            if !seen.contains(key) {
+                seen.insert(key.clone());
+            } else {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-            let msg = &v["message"];
-            let usage = &msg["usage"];
-            if usage.is_null() {
-                continue;
-            }
-            let Some(ts) = v["timestamp"].as_str() else { continue };
-            let Ok(dt) = DateTime::parse_from_rfc3339(ts) else { continue };
-            let dt = dt.with_timezone(&Utc);
-
-            // Skip a record we've already counted under a different file. Only
-            // dedupe when both ids are present, mirroring ccusage.
-            if let (Some(id), Some(req)) = (msg["id"].as_str(), v["requestId"].as_str()) {
-                if !seen.insert((id.to_string(), req.to_string())) {
-                    continue;
-                }
-            }
-
-            let model = msg["model"].as_str().unwrap_or("");
-            let family = family_of(model);
-            let tin = usage["input_tokens"].as_u64().unwrap_or(0);
-            let tout = usage["output_tokens"].as_u64().unwrap_or(0);
-            let tcw = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-            let tcr = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-            let tokens = tin + tout + tcw + tcr;
-
-            let p = price(family);
-            let cost = (tin as f64 * p.input
-                + tout as f64 * p.output
-                + tcw as f64 * p.cache_write
-                + tcr as f64 * p.cache_read)
-                / 1e6;
-
-            let session_id = v["sessionId"].as_str().unwrap_or("?").to_string();
-
-            records.push(Record {
-                dt,
-                tokens,
-                cost,
-                is_opus: family == "opus",
-                family,
-                session_id,
-                project: project.clone(),
-            });
         }
+        records.push(&cached.record);
     }
 
-    build_snapshot(records, files_scanned, roots, plan, now)
-}
-
-fn find_jsonl(root: &Path) -> Vec<PathBuf> {
-    let pattern = format!("{}/**/*.jsonl", root.to_string_lossy());
-    match glob::glob(&pattern) {
-        Ok(paths) => paths.filter_map(Result::ok).collect(),
-        Err(_) => Vec::new(),
-    }
+    build_snapshot(records, parsed.found(), roots, plan, now)
 }
 
 fn build_snapshot(
-    records: Vec<Record>,
+    records: Vec<&Record>,
     files_scanned: usize,
     roots: &ScanRoots,
     plan: &str,
@@ -652,36 +639,39 @@ fn build_snapshot(
     };
 
     // ---- per-day week chart (7 days incl. today) ----
-    let mut day_tokens: HashMap<String, u64> = HashMap::new();
-    let mut day_cost: HashMap<String, f64> = HashMap::new();
+    // Keyed by date, not by a formatted string: this runs once per record,
+    // and formatting and allocating a key for each was the largest cost left
+    // once the logs stopped being re-read on every refresh.
+    let mut day_tokens: HashMap<NaiveDate, u64> = HashMap::new();
+    let mut day_cost: HashMap<NaiveDate, f64> = HashMap::new();
     for r in &records {
-        let key = r.dt.format("%Y-%m-%d").to_string();
-        *day_tokens.entry(key.clone()).or_insert(0) += r.tokens;
+        let key = r.dt.date_naive();
+        *day_tokens.entry(key).or_insert(0) += r.tokens;
         *day_cost.entry(key).or_insert(0.0) += r.cost;
     }
     let today = now.date_naive();
     let mut week: Vec<WeekDay> = Vec::with_capacity(7);
+    let mut week_day_toks = [0u64; 7];
     let mut week_max = 1u64;
     let mut week_tokens_total = 0u64;
     let mut week_cost_total = 0.0;
-    for i in (0..7).rev() {
+    for (n, i) in (0..7).rev().enumerate() {
         let d = today - chrono::Days::new(i);
-        let key = d.format("%Y-%m-%d").to_string();
-        let toks = *day_tokens.get(&key).unwrap_or(&0);
-        let cost = *day_cost.get(&key).unwrap_or(&0.0);
+        let toks = *day_tokens.get(&d).unwrap_or(&0);
+        let cost = *day_cost.get(&d).unwrap_or(&0.0);
         week_tokens_total += toks;
         week_cost_total += cost;
         week_max = week_max.max(toks);
+        week_day_toks[n] = toks;
         week.push(WeekDay {
             day: weekday_abbr(d.weekday().num_days_from_monday()),
-            date: key,
+            date: d.format("%Y-%m-%d").to_string(),
             tok_fmt: fmt_tokens(toks as f64),
             cost_fmt: fmt_cost(cost),
             bar_pct: 0, // filled below once max is known
         });
     }
-    for w in week.iter_mut() {
-        let toks = day_tokens.get(&w.date).copied().unwrap_or(0);
+    for (w, toks) in week.iter_mut().zip(week_day_toks) {
         w.bar_pct = ((toks as f64 / week_max as f64) * 100.0).round() as u32;
     }
 
@@ -721,20 +711,28 @@ fn build_snapshot(
     // provider can actually report differs — see `scan_kimi` / `scan_copilot`
     // for the per-provider caveats — so token and cost figures are rendered to
     // strings here and an em dash stands in for anything unavailable.
-    let mut sessions: HashMap<String, SessionAgg> = HashMap::new();
+    // Not `entry()`: that clones the key for every record, and nearly every
+    // record belongs to a session already on the map.
+    let mut sessions: HashMap<Arc<str>, SessionAgg> = HashMap::new();
     for r in &records {
-        let agg = sessions.entry(r.session_id.clone()).or_insert(SessionAgg {
-            tokens: 0,
-            cost: 0.0,
-            project: r.project.clone(),
-            last: r.dt,
-            family: r.family,
-        });
-        agg.tokens += r.tokens;
-        agg.cost += r.cost;
-        if r.dt > agg.last {
-            agg.last = r.dt;
-            agg.family = r.family;
+        if let Some(agg) = sessions.get_mut(&*r.session_id) {
+            agg.tokens += r.tokens;
+            agg.cost += r.cost;
+            if r.dt > agg.last {
+                agg.last = r.dt;
+                agg.family = r.family;
+            }
+        } else {
+            sessions.insert(
+                r.session_id.clone(),
+                SessionAgg {
+                    tokens: r.tokens,
+                    cost: r.cost,
+                    project: r.project.clone(),
+                    last: r.dt,
+                    family: r.family,
+                },
+            );
         }
     }
     let session_count = sessions.len();
@@ -742,7 +740,7 @@ fn build_snapshot(
     // Cap the rows each provider contributes to the most-recent N. The list is
     // scrollable, not infinite — a long history would otherwise render an
     // unbounded DOM. The GLM summary row is added afterward and always kept.
-    let mut claude: Vec<(&String, &SessionAgg)> = sessions.iter().collect();
+    let mut claude: Vec<(&Arc<str>, &SessionAgg)> = sessions.iter().collect();
     claude.sort_by(|a, b| b.1.last.cmp(&a.1.last));
 
     // Each row carries the instant used for ordering, so rows from different
@@ -1040,15 +1038,15 @@ fn read_kimi_usage(session_dir: &Path) -> Vec<KimiUsage> {
     };
     let mut out = Vec::new();
     for wire in &wires {
-        for line in read_lines(wire) {
+        reader::for_each_line(wire, |line| {
             // Cheap reject before the JSON parse — usage records are a small
             // fraction of a wire log's lines.
-            if !line.contains("\"usage.record\"") {
-                continue;
+            if !reader::contains(line, b"\"usage.record\"") {
+                return;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
             if v["type"].as_str() != Some("usage.record") {
-                continue;
+                return;
             }
             let u = &v["usage"];
             let tokens = u["inputOther"].as_u64().unwrap_or(0)
@@ -1056,7 +1054,7 @@ fn read_kimi_usage(session_dir: &Path) -> Vec<KimiUsage> {
                 + u["inputCacheCreation"].as_u64().unwrap_or(0)
                 + u["output"].as_u64().unwrap_or(0);
             let Some(at) = v["time"].as_i64().and_then(DateTime::from_timestamp_millis) else {
-                continue;
+                return;
             };
             // Models are reported namespaced (`kimi-code/k3`); the badge wants
             // the bare name.
@@ -1068,7 +1066,7 @@ fn read_kimi_usage(session_dir: &Path) -> Vec<KimiUsage> {
                 .unwrap_or("")
                 .to_string();
             out.push(KimiUsage { tokens, model, at });
-        }
+        });
     }
     out
 }
@@ -1126,21 +1124,21 @@ fn scan_copilot(root: &Path) -> Vec<(DateTime<Utc>, SessionRow)> {
         let mut tokens: Option<u64> = None;
         let mut premium: Option<f64> = None;
 
-        for line in read_lines(&log) {
-            // Event logs reach single-digit MB and are re-read on every
-            // refresh, so the timestamp — needed from every line — is pulled
-            // out by substring scan and only the handful of `session.*` lines
-            // are handed to the JSON parser.
-            if let Some(ts) = extract_timestamp(&line) {
+        reader::for_each_line(&log, |line| {
+            // Event logs reach single-digit MB and come up on every refresh,
+            // so the timestamp — needed from every line — is pulled out by
+            // substring scan and only the handful of `session.*` lines are
+            // handed to the JSON parser.
+            if let Some(ts) = extract_timestamp(line) {
                 last = Some(match last {
                     Some(prev) if prev > ts => prev,
                     _ => ts,
                 });
             }
-            if !line.contains("\"type\":\"session.") {
-                continue;
+            if !reader::contains(line, b"\"type\":\"session.") {
+                return;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
             let data = &v["data"];
             match v["type"].as_str() {
                 Some("session.start") | Some("session.resume") => {
@@ -1161,7 +1159,7 @@ fn scan_copilot(root: &Path) -> Vec<(DateTime<Utc>, SessionRow)> {
                 }
                 _ => {}
             }
-        }
+        });
 
         let Some(last) = last else { continue };
         let id = log
@@ -1458,20 +1456,20 @@ fn read_grok_usage(
     let mut events: Vec<(DateTime<Utc>, u64, String)> = Vec::new();
 
     let updates = session_dir.join("updates.jsonl");
-    for line in read_lines(&updates) {
-        if !(line.contains("\"input_tokens\"") || line.contains("\"inputTokens\"")) {
-            continue;
+    reader::for_each_line(&updates, |line| {
+        if !(reader::contains(line, b"\"input_tokens\"") || reader::contains(line, b"\"inputTokens\"")) {
+            return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
         let parts = grok_line_events(&v, fallback_model);
         if parts.is_empty() {
-            continue;
+            return;
         }
         let at = grok_update_time(&v).unwrap_or(fallback_at);
         for (n, model) in parts {
             events.push((at, n, model));
         }
-    }
+    });
     // signals.json is a session-end roll-up. Prefer the per-turn updates so a
     // running session (no signals file yet) still counts, and so we don't
     // double-count a completed one.
@@ -1725,17 +1723,20 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
     let mut is_subagent = false;
     let mut rate: Option<CodexRateSnap> = None;
 
-    for line in read_lines(path) {
-        if !(line.contains("token_count")
-            || line.contains("turn_context")
-            || line.contains("session_meta"))
+    let token_count = memchr::memmem::Finder::new(b"token_count");
+    let turn_context = memchr::memmem::Finder::new(b"turn_context");
+    let session_meta = memchr::memmem::Finder::new(b"session_meta");
+    reader::for_each_line(path, |line| {
+        if token_count.find(line).is_none()
+            && turn_context.find(line).is_none()
+            && session_meta.find(line).is_none()
         {
-            continue;
+            return;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { return };
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let payload = v.get("payload").unwrap_or(&v);
-        let at = extract_timestamp(&line)
+        let at = extract_timestamp(line)
             .or_else(|| {
                 payload
                     .get("timestamp")
@@ -1783,7 +1784,7 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
             || kind == "event_msg"
                 && payload.get("type").and_then(|t| t.as_str()) == Some("token_count");
         if !is_token_count {
-            continue;
+            return;
         }
         if let Some(snap) = parse_codex_rate_limits(payload, at.unwrap_or(last.unwrap_or_else(Utc::now))) {
             if rate.as_ref().map(|prev| snap.at >= prev.at).unwrap_or(true) {
@@ -1807,7 +1808,7 @@ fn read_codex_session(path: &Path) -> Option<CodexSession> {
         {
             last_total = Some((stamp, n, model_now));
         }
-    }
+    });
 
     if is_subagent {
         return None;
@@ -2018,17 +2019,6 @@ fn build_codex_week(
 
 // ---------- Shared helpers ----------
 
-/// Read a file as lines, yielding nothing when it can't be opened. Streaming
-/// keeps multi-hundred-KB wire/event logs off the heap all at once.
-fn read_lines(path: &Path) -> impl Iterator<Item = String> {
-    use std::io::BufRead;
-    std::fs::File::open(path)
-        .ok()
-        .map(|f| std::io::BufReader::new(f).lines().map_while(Result::ok))
-        .into_iter()
-        .flatten()
-}
-
 /// Pull an event's own RFC3339 `"timestamp"` out of a JSONL line without
 /// parsing it.
 ///
@@ -2036,12 +2026,12 @@ fn read_lines(path: &Path) -> impl Iterator<Item = String> {
 /// near the end of each object, after the `data` payload — which may carry
 /// timestamps of its own (tool inputs record epoch millis, unquoted, so they
 /// can't match this pattern anyway).
-fn extract_timestamp(line: &str) -> Option<DateTime<Utc>> {
-    const KEY: &str = "\"timestamp\":\"";
-    let start = line.rfind(KEY)? + KEY.len();
+fn extract_timestamp(line: &[u8]) -> Option<DateTime<Utc>> {
+    const KEY: &[u8] = b"\"timestamp\":\"";
+    let start = memchr::memmem::FinderRev::new(KEY).rfind(line)? + KEY.len();
     let rest = &line[start..];
-    let end = rest.find('"')?;
-    DateTime::parse_from_rfc3339(&rest[..end])
+    let end = memchr::memchr(b'"', rest)?;
+    DateTime::parse_from_rfc3339(std::str::from_utf8(&rest[..end]).ok()?)
         .ok()
         .map(|d| d.with_timezone(&Utc))
 }
@@ -3088,15 +3078,15 @@ mod tests {
         // `data` carries an unquoted epoch-millis timestamp; the event's own
         // RFC3339 one trails it.
         let line = r#"{"type":"hook.start","data":{"timestamp":1781974216372},"id":"x","timestamp":"2026-06-17T19:30:00.000Z","parentId":"y"}"#;
-        let got = extract_timestamp(line).unwrap();
+        let got = extract_timestamp(line.as_bytes()).unwrap();
         assert_eq!(got.to_rfc3339(), "2026-06-17T19:30:00+00:00");
     }
 
     #[test]
     fn extract_timestamp_returns_none_without_one() {
-        assert!(extract_timestamp(r#"{"type":"x","data":{}}"#).is_none());
+        assert!(extract_timestamp(br#"{"type":"x","data":{}}"#).is_none());
         // Present but unparseable — not a panic, just no timestamp.
-        assert!(extract_timestamp(r#"{"timestamp":"not-a-date"}"#).is_none());
+        assert!(extract_timestamp(br#"{"timestamp":"not-a-date"}"#).is_none());
     }
 
     #[test]
@@ -3502,6 +3492,96 @@ mod tests {
         assert_eq!(
             glob_under(&p, r"sessions\**\*.jsonl"),
             "C:/Users/test/.codex/sessions/**/*.jsonl"
+        );
+    }
+
+    // ── Incremental Claude scan ──
+
+    /// One assistant line with usage. `msg` keys both ids the dedupe uses, so
+    /// two lines with the same `msg` are the same message.
+    fn usage_line(ts: &str, session: &str, msg: &str, tokens: u64) -> String {
+        format!(
+            r#"{{"timestamp":"{ts}","sessionId":"{session}","requestId":"req-{msg}","message":{{"id":"msg-{msg}","model":"claude-sonnet-4-5","usage":{{"input_tokens":{tokens},"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_cached_rescan_matches_a_full_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = tmp.path().join("claude");
+        let zai = tmp.path().join("zai");
+        std::fs::create_dir_all(&zai).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-06-17T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let roots = ScanRoots {
+            claude: claude.clone(),
+            zai,
+            ..Default::default()
+        };
+        write_jsonl(&claude, "proj-a", &[
+            &usage_line("2026-06-17T19:00:00.000Z", "s1", "1", 100),
+            &usage_line("2026-06-17T18:00:00.000Z", "s1", "2", 200),
+        ]);
+        write_jsonl(&claude, "proj-b", &[
+            &usage_line("2026-06-17T17:00:00.000Z", "s2", "3", 300),
+        ]);
+
+        // The whole snapshot, as the frontend receives it.
+        let json = |snap: &UsageSnapshot| serde_json::to_value(snap).unwrap();
+
+        // A cached first read is a full one.
+        let mut cache = ScanCache::default();
+        let first = json(&scan_roots_cached(&mut cache, &roots, "max5x", now));
+        assert_eq!(first, json(&scan_roots(&roots, "max5x", now)));
+        assert_eq!(first["kpi"]["totalTokens"], "600");
+
+        // Both files grow. proj-a's new lines include a repeat of a message
+        // proj-b already holds — and because proj-a is read first, it is now
+        // proj-b's copy that has to be dropped, not proj-a's.
+        let log = claude.join("proj-a").join("session.jsonl");
+        let mut text = std::fs::read_to_string(&log).unwrap();
+        text.push_str(&usage_line("2026-06-17T19:30:00.000Z", "s1", "4", 400));
+        text.push('\n');
+        text.push_str(&usage_line("2026-06-17T19:40:00.000Z", "s1", "3", 50));
+        text.push('\n');
+        std::fs::write(&log, &text).unwrap();
+
+        let warm = json(&scan_roots_cached(&mut cache, &roots, "max5x", now));
+        assert_eq!(warm, json(&scan_roots(&roots, "max5x", now)));
+        assert_eq!(warm["kpi"]["totalTokens"], "750");
+
+        // And again, with nothing changed in between.
+        assert_eq!(json(&scan_roots_cached(&mut cache, &roots, "max5x", now)), warm);
+    }
+
+    /// Opt-in, developer-machine benchmark: times a first scan of the real
+    /// logs under this user's home and a second one straight after, which
+    /// only has to read what changed. Prints durations and counts only —
+    /// never log contents.
+    ///
+    ///     cargo test --release --lib real_logs_cold_then_warm -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn real_logs_cold_then_warm() {
+        use std::time::Instant;
+        let Some(home) = dirs::home_dir() else { return };
+        let roots = ScanRoots::for_home(&home);
+        let now = Utc::now();
+
+        let mut cache = ScanCache::default();
+        // A first scan: every log is read in full.
+        let t = Instant::now();
+        let _ = scan_roots_cached(&mut cache, &roots, "max5x", now);
+        let cold = t.elapsed();
+        // Straight after: the same work, with nothing changed on disk.
+        let t = Instant::now();
+        let snap = scan_roots_cached(&mut cache, &roots, "max5x", now);
+        let warm = t.elapsed();
+        eprintln!(
+            "scan of {} Claude logs: first {cold:?}, then {warm:?} ({} sessions)",
+            snap.meta.files_scanned,
+            snap.providers[0].sessions,
         );
     }
 }

@@ -40,6 +40,7 @@ argon2 = "0.5"
 base64 = "0.22"
 sha2 = "0.10"
 machine-uid = "0.5"
+memchr = "2"
 toml_edit = "0.22"
 
 [dev-dependencies]
