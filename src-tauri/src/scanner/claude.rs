@@ -18,6 +18,11 @@
 //! Records always come back in file order, lines in order within a file. The
 //! cross-file dedupe and the floating-point sums downstream both depend on
 //! that, so nothing here may reorder, merge or filter them.
+//!
+//! One deliberate difference from the read this replaced: a line that isn't
+//! valid UTF-8 is skipped on its own. Nothing here validates a whole file,
+//! so one bad byte — a multi-byte character cut off mid-write — costs its
+//! line, not every session that shares its log.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -1120,6 +1125,55 @@ mod tests {
         // read…
         assert_eq!(cache.files[&log].consumed, plain_line().len() as u64 + 1);
         // …and is looked at again next time, with the same answer.
+        let (again, _) = read_all(&root, &mut cache);
+        assert_eq!(again, records);
+    }
+
+    #[test]
+    fn one_bad_byte_costs_its_line_not_its_file() {
+        // The read this replaced called `read_to_string`, which fails on a
+        // whole file that holds a byte which isn't UTF-8 — so every session
+        // in it vanished from the totals whenever a scan caught a log
+        // mid-write of a multi-byte character. This reader works in bytes
+        // and only the line the byte sits in is lost. That is a deliberate
+        // difference from the original read, not an oversight.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("claude");
+        let log = root.join("proj").join("s.jsonl");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let mut bytes = plain_line().into_bytes();
+        bytes.push(b'\n');
+        let mut damaged =
+            usage_json(&mut Rng(21), "s1", "m-damaged", "r-damaged", "2026-06-18T00:00:00Z")
+                .into_bytes();
+        damaged.insert(damaged.len() - 1, 0xFF);
+        bytes.extend_from_slice(&damaged);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            usage_json(&mut Rng(22), "s1", "m-sound", "r-sound", "2026-06-18T01:00:00Z").as_bytes(),
+        );
+        bytes.push(b'\n');
+        std::fs::write(&log, bytes).unwrap();
+
+        let mut cache = ClaudeCache::default();
+        let (records, files) = read_all(&root, &mut cache);
+        assert_eq!(files, 1);
+        let kept: Vec<(String, String)> = records
+            .iter()
+            .filter_map(|r| r.key.clone())
+            .map(|k| (k.0.to_string(), k.1.to_string()))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("msg_1".to_string(), "req_1".to_string()),
+                ("m-sound".to_string(), "r-sound".to_string()),
+            ],
+            "the two sound lines count; the damaged one is the only loss"
+        );
+        // For contrast: the original read lost all three.
+        assert!(legacy_records(&root).is_empty());
+        // And a repeat read through the cache says the same.
         let (again, _) = read_all(&root, &mut cache);
         assert_eq!(again, records);
     }
